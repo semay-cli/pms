@@ -1,5 +1,8 @@
 # Codebase Workflow — how data flows through the packages
 
+> Package deep dives: [engine](docs/internals/ENGINE.md) · [broker](docs/internals/BROKER.md) · [executors](docs/internals/EXECUTORS.md)
+
+
 Mermaid diagrams render on GitHub, GitLab, and in GoLand/VS Code with the Mermaid plugin.
 Package paths are relative to `pms-back/internal/` unless noted.
 

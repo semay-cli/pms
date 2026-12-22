@@ -23,9 +23,11 @@ templates, response extractors, routing rules and approval rules are all data.
 | Document | For |
 |---|---|
 | [docs/FIXTURES.md](docs/FIXTURES.md) | **Start here**: the demo workflows, fake users, fake customers, the end-to-end scenarios (seed + regression run), and SQL to follow them in the database |
+| [docs/WORKFLOW_DATA_GUIDE.md](docs/WORKFLOW_DATA_GUIDE.md) | Building workflows on the mock services, chaining one service's response into the next, and the exact request/response/context at order start, at every stage and between stages (with an importable tutorial workflow) |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Walkthrough: build a workflow in the UI, test stages, run & monitor orders, approvals |
 | [TECHNICAL.md](TECHNICAL.md) | Architecture, data model, engine semantics, stage configuration reference, templating, reliability, security, configuration |
 | [CODEBASE_WORKFLOW.md](CODEBASE_WORKFLOW.md) | Mermaid diagrams of the data flow showing which package does what |
+| [docs/internals/ENGINE.md](docs/internals/ENGINE.md) · [BROKER.md](docs/internals/BROKER.md) · [EXECUTORS.md](docs/internals/EXECUTORS.md) | Deep dives per backend package: code walkthrough, state machines, sequence and flow diagrams, failure modes, known gaps |
 | [AGENTS.md](AGENTS.md) | Rules for AI agents and contributors: layout, commands, invariants, how to extend |
 | [docs/KEYCLOAK.md](docs/KEYCLOAK.md) | Turning authentication on, realm/roles/users, machine clients |
 | [pms-back/api/openapi.yaml](pms-back/api/openapi.yaml) | OpenAPI 3 spec (Swagger UI served at `/api/docs`) |

@@ -1,0 +1,585 @@
+{
+  "format": "pms.workflow/v1",
+  "workflow": {
+    "key": "quote_and_promise",
+    "name": "Quote & Promise (tutorial)",
+    "description": "Tutorial: chains REST, DB and SOAP responses into a decision, builds an object, posts it, notifies, and routes errors. See docs/WORKFLOW_DATA_GUIDE.md.",
+    "tags": [
+      "tutorial",
+      "mock"
+    ]
+  },
+  "version": {
+    "start_stage_key": "stock",
+    "changelog": "Tutorial workflow from docs/examples",
+    "settings": {
+      "sample_payload": {
+        "quote_id": "Q-1001",
+        "customer": {
+          "id": "CUST-001",
+          "name": "Acme Corp",
+          "email": "buyer@acme.test"
+        },
+        "sku": "SKU-100",
+        "quantity": 5,
+        "unit_price": 45,
+        "amount": 225,
+        "currency": "USD"
+      },
+      "required_fields": [
+        "quote_id",
+        "customer.id",
+        "sku",
+        "quantity",
+        "amount"
+      ],
+      "max_steps": 50
+    },
+    "stages": [
+      {
+        "key": "stock",
+        "name": "Stock level (REST GET)",
+        "type": "rest",
+        "description": "continue_on_error: a 404 for an unknown SKU becomes outcome 'failure' and is routed instead of failing the order",
+        "config": {
+          "method": "GET",
+          "url": "{{vars.MOCK_REST_URL}}/api/inventory/{{order.sku | urlencode}}",
+          "auth": {
+            "type": "api_key",
+            "key_name": "X-API-Key",
+            "key_value": "{{vars.MOCK_API_KEY}}",
+            "in": "header"
+          },
+          "continue_on_error": true
+        },
+        "retry_policy": {
+          "max_retries": 2,
+          "backoff_ms": 500,
+          "backoff_multiplier": 2,
+          "max_backoff_ms": 4000
+        },
+        "timeout_ms": 10000,
+        "position": {
+          "x": 0,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "available",
+            "expression": "$.data.available"
+          },
+          {
+            "name": "warehouse",
+            "expression": "$.data.warehouse"
+          },
+          {
+            "name": "product",
+            "expression": "$.data.name"
+          },
+          {
+            "name": "http_status",
+            "expression": "{{meta_response.status_code}}"
+          }
+        ]
+      },
+      {
+        "key": "customer",
+        "name": "Customer profile (DB)",
+        "type": "database",
+        "description": "No row \u2192 outcome 'empty'; the defaults make later stages work anyway",
+        "config": {
+          "connection": "mock_lookup",
+          "mode": "query",
+          "sql": "SELECT tier, discount_pct, account_manager\nFROM customers\nWHERE customer_id = {{order.customer.id}} AND active"
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 10000,
+        "position": {
+          "x": 300,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "tier",
+            "expression": "$.first.tier",
+            "default_value": "STANDARD"
+          },
+          {
+            "name": "discount_pct",
+            "expression": "$.first.discount_pct",
+            "default_value": 0
+          },
+          {
+            "name": "account_manager",
+            "expression": "$.first.account_manager",
+            "default_value": ""
+          }
+        ]
+      },
+      {
+        "key": "credit",
+        "name": "Credit check (SOAP)",
+        "type": "soap",
+        "description": "",
+        "config": {
+          "endpoint": "{{vars.MOCK_SOAP_URL}}/soap/credit",
+          "soap_action": "http://pms.local/credit/CheckCredit",
+          "version": "1.1",
+          "envelope": "<soapenv:Envelope xmlns:soapenv=\"http://schemas.xmlsoap.org/soap/envelope/\" xmlns:cr=\"http://pms.local/credit\">\n  <soapenv:Body>\n    <cr:CheckCreditRequest>\n      <cr:CustomerId>{{order.customer.id}}</cr:CustomerId>\n      <cr:Amount>{{order.amount}}</cr:Amount>\n      <cr:Currency>{{order.currency | default:\"USD\"}}</cr:Currency>\n    </cr:CheckCreditRequest>\n  </soapenv:Body>\n</soapenv:Envelope>"
+        },
+        "retry_policy": {
+          "max_retries": 2,
+          "backoff_ms": 500,
+          "backoff_multiplier": 2,
+          "max_backoff_ms": 4000
+        },
+        "timeout_ms": 10000,
+        "position": {
+          "x": 600,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "score",
+            "expression": "$.CheckCreditResponse.CreditScore"
+          },
+          {
+            "name": "approved",
+            "expression": "$.CheckCreditResponse.Approved"
+          },
+          {
+            "name": "risk",
+            "expression": "$.CheckCreditResponse.RiskLevel"
+          },
+          {
+            "name": "ref",
+            "expression": "$.CheckCreditResponse.ReferenceId"
+          },
+          {
+            "name": "currency",
+            "expression": "$.CheckCreditResponse.RequestedAmount.@currency"
+          }
+        ]
+      },
+      {
+        "key": "decide",
+        "name": "Promise or backorder? (decision)",
+        "type": "decision",
+        "description": "",
+        "config": {
+          "default_branch": "decline",
+          "branches": [
+            {
+              "name": "promise",
+              "label": "In stock and credit ok",
+              "condition": {
+                "type": "group",
+                "logic": "AND",
+                "conditions": [
+                  {
+                    "type": "rule",
+                    "left": "steps.stock.output.available",
+                    "operator": "gte",
+                    "right": "order.quantity",
+                    "right_type": "path"
+                  },
+                  {
+                    "type": "rule",
+                    "left": "steps.credit.output.approved",
+                    "operator": "is_true"
+                  }
+                ]
+              }
+            },
+            {
+              "name": "backorder",
+              "label": "Credit ok, not enough stock",
+              "condition": {
+                "type": "group",
+                "logic": "AND",
+                "conditions": [
+                  {
+                    "type": "rule",
+                    "left": "steps.credit.output.approved",
+                    "operator": "is_true"
+                  }
+                ]
+              }
+            }
+          ]
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 0,
+        "position": {
+          "x": 900,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": []
+      },
+      {
+        "key": "build_quote",
+        "name": "Build quote object (map)",
+        "type": "automatic",
+        "description": "",
+        "config": {
+          "action": "map",
+          "mappings": [
+            {
+              "key": "quote_id",
+              "value": "order.quote_id"
+            },
+            {
+              "key": "customer.id",
+              "value": "order.customer.id"
+            },
+            {
+              "key": "customer.tier",
+              "value": "steps.customer.output.tier"
+            },
+            {
+              "key": "product",
+              "value": "steps.stock.output.product"
+            },
+            {
+              "key": "quantity",
+              "value": "order.quantity"
+            },
+            {
+              "key": "unit_price",
+              "value": "order.unit_price"
+            },
+            {
+              "key": "discount_pct",
+              "value": "steps.customer.output.discount_pct"
+            },
+            {
+              "key": "ship_from",
+              "value": "steps.stock.output.warehouse"
+            },
+            {
+              "key": "credit_ref",
+              "value": "steps.credit.output.ref"
+            },
+            {
+              "key": "promise",
+              "value": "steps.decide.outcome"
+            },
+            {
+              "key": "issued_at",
+              "value": "{{fn.now}}"
+            }
+          ]
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 0,
+        "position": {
+          "x": 1200,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": []
+      },
+      {
+        "key": "send_quote",
+        "name": "Send quote (REST POST)",
+        "type": "rest",
+        "description": "",
+        "config": {
+          "method": "POST",
+          "url": "{{vars.MOCK_REST_URL}}/api/echo",
+          "body_mode": "json",
+          "headers": [
+            {
+              "key": "X-Correlation-Id",
+              "value": "{{meta.reference}}"
+            }
+          ],
+          "body": "{\"quote\": \"{{steps.build_quote.output}}\", \"note\": \"Quote {{order.quote_id}} for {{order.customer.name}}\"}"
+        },
+        "retry_policy": {
+          "max_retries": 2,
+          "backoff_ms": 500,
+          "backoff_multiplier": 2,
+          "max_backoff_ms": 4000
+        },
+        "timeout_ms": 10000,
+        "position": {
+          "x": 1500,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "accepted_quote_id",
+            "expression": "$.body.quote.quote_id"
+          },
+          {
+            "name": "http_status",
+            "expression": "{{meta_response.status_code}}"
+          }
+        ]
+      },
+      {
+        "key": "notify",
+        "name": "Notify customer (webhook)",
+        "type": "automatic",
+        "description": "",
+        "config": {
+          "action": "webhook",
+          "webhook": {
+            "method": "POST",
+            "url": "{{vars.MOCK_REST_URL}}/api/notifications",
+            "body_mode": "json",
+            "auth": {
+              "type": "api_key",
+              "key_name": "X-API-Key",
+              "key_value": "{{vars.MOCK_API_KEY}}",
+              "in": "header"
+            },
+            "body": "{\"channel\": \"email\", \"to\": \"{{order.customer.email}}\", \"template\": \"quote_ready\", \"data\": {\"quote_id\": \"{{order.quote_id}}\", \"promise\": \"{{steps.decide.outcome}}\", \"product\": \"{{steps.stock.output.product}}\"}}"
+          }
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 0,
+        "position": {
+          "x": 1800,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": [
+          {
+            "name": "notification_id",
+            "expression": "$.notification_id"
+          }
+        ]
+      },
+      {
+        "key": "quoted",
+        "name": "Quoted (set status)",
+        "type": "automatic",
+        "description": "",
+        "config": {
+          "action": "set_status",
+          "business_status": "QUOTED_{{steps.decide.outcome | upper}}",
+          "metadata": [
+            {
+              "key": "credit_ref",
+              "value": "steps.credit.output.ref"
+            },
+            {
+              "key": "notification_id",
+              "value": "steps.notify.output.notification_id"
+            }
+          ]
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 0,
+        "position": {
+          "x": 2100,
+          "y": 160
+        },
+        "inputs": [],
+        "outputs": []
+      },
+      {
+        "key": "declined",
+        "name": "Declined (set status)",
+        "type": "automatic",
+        "description": "",
+        "config": {
+          "action": "set_status",
+          "business_status": "DECLINED",
+          "metadata": [
+            {
+              "key": "reason",
+              "value": "credit score {{steps.credit.output.score}} ({{steps.credit.output.risk}} risk)"
+            }
+          ]
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 0,
+        "position": {
+          "x": 1200,
+          "y": 400
+        },
+        "inputs": [],
+        "outputs": []
+      },
+      {
+        "key": "unknown_sku",
+        "name": "Unknown SKU (set status)",
+        "type": "automatic",
+        "description": "",
+        "config": {
+          "action": "set_status",
+          "business_status": "UNKNOWN_SKU",
+          "metadata": [
+            {
+              "key": "http_status",
+              "value": "steps.stock.output.http_status"
+            },
+            {
+              "key": "error",
+              "value": "steps.stock.response.error"
+            }
+          ]
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 0,
+        "position": {
+          "x": 300,
+          "y": 400
+        },
+        "inputs": [],
+        "outputs": []
+      },
+      {
+        "key": "credit_unavailable",
+        "name": "Credit unavailable (set status)",
+        "type": "automatic",
+        "description": "",
+        "config": {
+          "action": "set_status",
+          "business_status": "CREDIT_UNAVAILABLE",
+          "metadata": [
+            {
+              "key": "error",
+              "value": "steps.credit.error"
+            }
+          ]
+        },
+        "retry_policy": {
+          "max_retries": 0,
+          "backoff_ms": 0,
+          "backoff_multiplier": 0,
+          "max_backoff_ms": 0
+        },
+        "timeout_ms": 0,
+        "position": {
+          "x": 900,
+          "y": 400
+        },
+        "inputs": [],
+        "outputs": []
+      }
+    ],
+    "transitions": [
+      {
+        "from_stage_key": "stock",
+        "to_stage_key": "customer",
+        "trigger": "success",
+        "label": "",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "stock",
+        "to_stage_key": "unknown_sku",
+        "trigger": "failure",
+        "label": "unknown sku",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "customer",
+        "to_stage_key": "credit",
+        "trigger": "*",
+        "label": "",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "credit",
+        "to_stage_key": "decide",
+        "trigger": "success",
+        "label": "",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "credit",
+        "to_stage_key": "credit_unavailable",
+        "trigger": "failure",
+        "label": "fault",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "decide",
+        "to_stage_key": "build_quote",
+        "trigger": "promise",
+        "label": "promise",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "decide",
+        "to_stage_key": "build_quote",
+        "trigger": "backorder",
+        "label": "backorder",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "decide",
+        "to_stage_key": "declined",
+        "trigger": "decline",
+        "label": "decline",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "build_quote",
+        "to_stage_key": "send_quote",
+        "trigger": "success",
+        "label": "",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "send_quote",
+        "to_stage_key": "notify",
+        "trigger": "success",
+        "label": "",
+        "priority": 0
+      },
+      {
+        "from_stage_key": "notify",
+        "to_stage_key": "quoted",
+        "trigger": "*",
+        "label": "",
+        "priority": 0
+      }
+    ]
+  }
+}
