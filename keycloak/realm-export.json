@@ -1,0 +1,225 @@
+{
+  "realm": "pms",
+  "displayName": "PMS Workflow Engine",
+  "enabled": true,
+  "sslRequired": "none",
+  "registrationAllowed": false,
+  "loginWithEmailAllowed": true,
+  "accessTokenLifespan": 900,
+  "ssoSessionIdleTimeout": 3600,
+  "roles": {
+    "realm": [
+      {
+        "name": "workflow_admin",
+        "description": "Design, version and publish workflows; manage connections & variables; everything else"
+      },
+      {
+        "name": "approver",
+        "description": "Decide approval tasks"
+      },
+      {
+        "name": "operator",
+        "description": "Initiate, monitor, retry, skip and cancel orders"
+      },
+      {
+        "name": "api_client",
+        "description": "External systems using the order lifecycle API"
+      }
+    ]
+  },
+  "clients": [
+    {
+      "clientId": "pms-ui",
+      "name": "PMS Web UI",
+      "enabled": true,
+      "publicClient": true,
+      "protocol": "openid-connect",
+      "standardFlowEnabled": true,
+      "directAccessGrantsEnabled": true,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false,
+      "redirectUris": [
+        "http://localhost:5173/*",
+        "http://localhost:3000/*"
+      ],
+      "webOrigins": [
+        "http://localhost:5173",
+        "http://localhost:3000"
+      ],
+      "attributes": {
+        "pkce.code.challenge.method": "S256",
+        "post.logout.redirect.uris": "http://localhost:5173/*##http://localhost:3000/*"
+      }
+    },
+    {
+      "clientId": "pms-api",
+      "name": "PMS machine-to-machine client",
+      "description": "Client-credentials client for external systems calling /api/v1/orders/*",
+      "enabled": true,
+      "publicClient": false,
+      "secret": "pms-api-secret",
+      "protocol": "openid-connect",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": false,
+      "serviceAccountsEnabled": true
+    }
+  ],
+  "users": [
+    {
+      "username": "admin",
+      "email": "admin@pms.local",
+      "firstName": "Ada",
+      "lastName": "Admin",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "admin123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "workflow_admin",
+        "approver",
+        "operator"
+      ]
+    },
+    {
+      "username": "approver",
+      "email": "approver@pms.local",
+      "firstName": "Mary",
+      "lastName": "Approver",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "approver123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "approver"
+      ]
+    },
+    {
+      "username": "operator",
+      "email": "operator@pms.local",
+      "firstName": "Otto",
+      "lastName": "Operator",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "operator123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "operator"
+      ]
+    },
+    {
+      "username": "wendy.admin",
+      "email": "wendy.admin@pms.local",
+      "firstName": "Wendy",
+      "lastName": "Admin",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "wendy123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "workflow_admin",
+        "approver",
+        "operator"
+      ]
+    },
+    {
+      "username": "olivia.ops",
+      "email": "olivia.ops@pms.local",
+      "firstName": "Olivia",
+      "lastName": "Ops",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "olivia123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "operator"
+      ]
+    },
+    {
+      "username": "mary.manager",
+      "email": "mary.manager@pms.local",
+      "firstName": "Mary",
+      "lastName": "Manager",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "mary123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "approver"
+      ]
+    },
+    {
+      "username": "frank.finance",
+      "email": "frank.finance@pms.local",
+      "firstName": "Frank",
+      "lastName": "Finance",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "frank123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "approver"
+      ]
+    },
+    {
+      "username": "pete.planner",
+      "email": "pete.planner@pms.local",
+      "firstName": "Pete",
+      "lastName": "Planner",
+      "enabled": true,
+      "emailVerified": true,
+      "credentials": [
+        {
+          "type": "password",
+          "value": "pete123",
+          "temporary": false
+        }
+      ],
+      "realmRoles": [
+        "operator"
+      ]
+    },
+    {
+      "username": "service-account-pms-api",
+      "enabled": true,
+      "serviceAccountClientId": "pms-api",
+      "realmRoles": [
+        "api_client"
+      ]
+    }
+  ]
+}

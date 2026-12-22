@@ -1,0 +1,126 @@
+# PMS Workflow Engine — full local stack.
+#
+#   cp .env.example .env
+#   docker compose up --build                      # auth disabled (KEYCLOAK_ENABLED=false)
+#   docker compose --profile auth up --build       # + Keycloak (set KEYCLOAK_ENABLED=true in .env)
+#
+# Host ports are configurable in .env so the stack can coexist with a local
+# Postgres / RabbitMQ (defaults avoid 5432/5433/5672).
+name: pms
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-pms}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pms}
+      POSTGRES_DB: ${POSTGRES_DB:-pms}
+    ports: ["${POSTGRES_HOST_PORT:-55432}:5432"]
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      - ./deploy/init-db.sql:/docker-entrypoint-initdb.d/01-init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-pms} -d ${POSTGRES_DB:-pms}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-guest}
+    hostname: pms-rabbitmq   # stable node name so the data volume is reused
+    volumes:
+      - rabbitdata:/var/lib/rabbitmq
+    ports:
+      - "${RABBITMQ_HOST_PORT:-5673}:5672"
+      - "${RABBITMQ_UI_HOST_PORT:-15673}:15672"   # management UI
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+
+  keycloak:
+    profiles: ["auth"]
+    image: quay.io/keycloak/keycloak:26.0
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-admin}
+      KC_HOSTNAME: http://localhost:${KEYCLOAK_HOST_PORT:-8180}
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HTTP_ENABLED: "true"
+      KC_HEALTH_ENABLED: "true"
+    ports: ["${KEYCLOAK_HOST_PORT:-8180}:8080"]
+    volumes:
+      - keycloakdata:/opt/keycloak/data        # realm changes, users, sessions survive restarts
+      - ./keycloak/realm-export.json:/opt/keycloak/data/import/realm-export.json:ro
+
+  mock-rest:
+    build: { context: ./mock-services, args: { SERVICE: mock-rest } }
+    environment:
+      ADDR: ":9001"
+      MOCK_DB_DSN: postgres://${POSTGRES_USER:-pms}:${POSTGRES_PASSWORD:-pms}@postgres:5432/${POSTGRES_DB:-pms}?sslmode=disable
+      MOCK_REST_SCHEMA: mock_rest
+      MOCK_API_KEY: ${MOCK_API_KEY:-demo-key-123}
+      MOCK_LATENCY_MS: ${MOCK_LATENCY_MS:-0}
+      MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0}
+    ports: ["${MOCK_REST_HOST_PORT:-9001}:9001"]
+    depends_on: { postgres: { condition: service_healthy } }
+
+  mock-soap:
+    build: { context: ./mock-services, args: { SERVICE: mock-soap } }
+    environment:
+      ADDR: ":9002"
+      MOCK_DB_DSN: postgres://${POSTGRES_USER:-pms}:${POSTGRES_PASSWORD:-pms}@postgres:5432/${POSTGRES_DB:-pms}?sslmode=disable
+      MOCK_SOAP_SCHEMA: mock_soap
+      MOCK_LATENCY_MS: ${MOCK_LATENCY_MS:-0}
+      MOCK_ERROR_RATE: ${MOCK_ERROR_RATE:-0}
+    ports: ["${MOCK_SOAP_HOST_PORT:-9002}:9002"]
+    depends_on: { postgres: { condition: service_healthy } }
+
+  backend:
+    build: ./pms-back
+    environment:
+      APP_MODE: all
+      HTTP_ADDR: ":8080"
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      DATABASE_URL: postgres://${POSTGRES_USER:-pms}:${POSTGRES_PASSWORD:-pms}@postgres:5432/${POSTGRES_DB:-pms}?sslmode=disable
+      DB_SCHEMA: pms
+      AUTO_MIGRATE: "true"
+      SEED_DEMO: ${SEED_DEMO:-false}
+      MOCK_LOOKUP_DSN: postgres://${POSTGRES_USER:-pms}:${POSTGRES_PASSWORD:-pms}@postgres:5432/${POSTGRES_DB:-pms}?sslmode=disable&search_path=mock_lookup
+      # URLs as seen from the backend container (stored as global variables on first seed)
+      MOCK_REST_URL: http://mock-rest:9001
+      MOCK_SOAP_URL: http://mock-soap:9002
+      BROKER: rabbitmq
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-guest}:${RABBITMQ_PASSWORD:-guest}@rabbitmq:5672/
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-8}
+      CORS_ORIGINS: http://localhost:${UI_HOST_PORT:-3000},http://localhost:5173
+      KEYCLOAK_ENABLED: ${KEYCLOAK_ENABLED:-false}
+      KEYCLOAK_URL: http://keycloak:8080
+      KEYCLOAK_PUBLIC_URL: http://localhost:${KEYCLOAK_HOST_PORT:-8180}
+      KEYCLOAK_REALM: ${KEYCLOAK_REALM:-pms}
+      KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-pms-ui}
+      KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
+      KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:-}
+    ports: ["${BACKEND_HOST_PORT:-8080}:8080"]
+    depends_on:
+      postgres: { condition: service_healthy }
+      rabbitmq: { condition: service_healthy }
+      mock-rest: { condition: service_started }
+      mock-soap: { condition: service_started }
+    restart: on-failure
+
+  ui:
+    build: ./pms-ui
+    ports: ["${UI_HOST_PORT:-3000}:80"]
+    depends_on: [backend]
+
+# Named volumes persist across `docker compose down` (use `down -v` to wipe).
+volumes:
+  pgdata:
+  rabbitdata:
+  keycloakdata:

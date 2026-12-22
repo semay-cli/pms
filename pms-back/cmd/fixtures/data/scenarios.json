@@ -1,0 +1,861 @@
+{
+  "_comment": "Fake end-to-end flows. Each scenario is initiated through the public API as `actor`, then each step waits for the order status in `when` and performs `do` (approve|reject|cancel|retry|skip|resume) as persona `as` with `body`. `expect` is asserted at the end (path = executed stage keys in order, consecutive repeats from retries collapsed). Tags: happy = fully successful, inbox = deliberately left waiting for a human (seed only), human/rejection/failure/resilience describe the path.",
+  "scenarios": [
+    {
+      "name": "fo-auto-gold",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy"
+      ],
+      "actor": "storefront",
+      "title": "GOLD customer within auto-approve limit → straight through → FULFILLED",
+      "payload": {
+        "order_id": "SO-1001",
+        "customer": {
+          "id": "CUST-001",
+          "name": "Acme Corp",
+          "email": "buyer@cust-001.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 2,
+            "unit_price": 49.5
+          }
+        ],
+        "total_amount": 99.0,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      }
+    },
+    {
+      "name": "fo-auto-platinum",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy"
+      ],
+      "actor": "storefront",
+      "title": "PLATINUM customer, bulk order → straight through → FULFILLED",
+      "payload": {
+        "order_id": "SO-1002",
+        "customer": {
+          "id": "CUST-004",
+          "name": "Umbrella Group",
+          "email": "buyer@cust-004.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-400",
+            "quantity": 50,
+            "unit_price": 2.5
+          }
+        ],
+        "total_amount": 125.0,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      }
+    },
+    {
+      "name": "fo-auto-northwind",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy"
+      ],
+      "actor": "storefront",
+      "title": "New GOLD customer Northwind (score 760, limit 3000) → FULFILLED",
+      "payload": {
+        "order_id": "SO-1003",
+        "customer": {
+          "id": "CUST-005",
+          "name": "Northwind Traders",
+          "email": "buyer@cust-005.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 20,
+            "unit_price": 45
+          }
+        ],
+        "total_amount": 900,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      }
+    },
+    {
+      "name": "fo-manager-approved",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy",
+        "human"
+      ],
+      "actor": "storefront",
+      "title": "SILVER customer over limit → manual review → Mary approves → FULFILLED",
+      "payload": {
+        "order_id": "SO-1004",
+        "customer": {
+          "id": "CUST-002",
+          "name": "Globex Inc",
+          "email": "buyer@cust-002.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-200",
+            "quantity": 3,
+            "unit_price": 199
+          }
+        ],
+        "total_amount": 597,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "steps": [
+        {
+          "when": "WAITING_APPROVAL",
+          "do": "approve",
+          "as": "mary.manager",
+          "body": {
+            "comment": "Known customer, approved for Q4 campaign"
+          }
+        }
+      ],
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "manager_approval",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      }
+    },
+    {
+      "name": "fo-inactive-customer-approved",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy",
+        "human"
+      ],
+      "actor": "storefront",
+      "title": "Deactivated customer (tier lookup returns no row → STANDARD) → Mary approves → FULFILLED",
+      "payload": {
+        "order_id": "SO-1005",
+        "customer": {
+          "id": "CUST-008",
+          "name": "Tailspin Toys",
+          "email": "buyer@cust-008.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 4,
+            "unit_price": 45
+          }
+        ],
+        "total_amount": 180,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "steps": [
+        {
+          "when": "WAITING_APPROVAL",
+          "do": "approve",
+          "as": "mary.manager",
+          "body": {
+            "comment": "Reactivation pending, ok this once"
+          }
+        }
+      ],
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "manager_approval",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      }
+    },
+    {
+      "name": "fo-recovered-by-retry",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy",
+        "failure"
+      ],
+      "actor": "storefront",
+      "title": "Credit bureau SOAP Fault → FAILED → Olivia retries with the corrected customer id → FULFILLED",
+      "payload": {
+        "order_id": "SO-1006",
+        "customer": {
+          "id": "CUST-666",
+          "name": "Acme Corp (typo in id)",
+          "email": "buyer@cust-666.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 1,
+            "unit_price": 49.5
+          }
+        ],
+        "total_amount": 49.5,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "steps": [
+        {
+          "when": "FAILED",
+          "do": "retry",
+          "as": "olivia.ops",
+          "body": {
+            "payload_overrides": {
+              "customer": {
+                "id": "CUST-001"
+              }
+            }
+          }
+        }
+      ],
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      }
+    },
+    {
+      "name": "fo-manager-rejected",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "rejection",
+        "human"
+      ],
+      "actor": "storefront",
+      "title": "Manual review → Mary rejects → REJECTED",
+      "payload": {
+        "order_id": "SO-1007",
+        "customer": {
+          "id": "CUST-002",
+          "name": "Globex Inc",
+          "email": "buyer@cust-002.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 15,
+            "unit_price": 199
+          }
+        ],
+        "total_amount": 2985,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "steps": [
+        {
+          "when": "WAITING_APPROVAL",
+          "do": "reject",
+          "as": "mary.manager",
+          "body": {
+            "comment": "Exceeds quarterly budget"
+          }
+        }
+      ],
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "REJECTED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "manager_approval",
+          "order_rejected"
+        ]
+      }
+    },
+    {
+      "name": "fo-bad-credit",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "rejection"
+      ],
+      "actor": "storefront",
+      "title": "Credit score 420 → automatic reject → REJECTED",
+      "payload": {
+        "order_id": "SO-1008",
+        "customer": {
+          "id": "CUST-003",
+          "name": "Initech LLC",
+          "email": "buyer@cust-003.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 1,
+            "unit_price": 49.5
+          }
+        ],
+        "total_amount": 49.5,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "REJECTED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "order_rejected"
+        ]
+      }
+    },
+    {
+      "name": "fo-out-of-stock",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "rejection"
+      ],
+      "actor": "storefront",
+      "title": "SKU-300 has no stock → automatic reject → REJECTED",
+      "payload": {
+        "order_id": "SO-1009",
+        "customer": {
+          "id": "CUST-001",
+          "name": "Acme Corp",
+          "email": "buyer@cust-001.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-300",
+            "quantity": 1,
+            "unit_price": 10
+          }
+        ],
+        "total_amount": 10,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "REJECTED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "order_rejected"
+        ]
+      }
+    },
+    {
+      "name": "fo-soap-fault",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "failure"
+      ],
+      "actor": "storefront",
+      "title": "Blacklisted customer → SOAP Fault after retries → FAILED (try Retry in the UI)",
+      "payload": {
+        "order_id": "SO-1010",
+        "customer": {
+          "id": "CUST-666",
+          "name": "Blacklisted Ltd",
+          "email": "buyer@cust-666.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 1,
+            "unit_price": 49.5
+          }
+        ],
+        "total_amount": 49.5,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "FAILED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check"
+        ]
+      }
+    },
+    {
+      "name": "fo-cancelled-compensated",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "human"
+      ],
+      "actor": "storefront",
+      "title": "Cancelled by Olivia while waiting for approval → compensation releases the stock reservation",
+      "payload": {
+        "order_id": "SO-1011",
+        "customer": {
+          "id": "CUST-006",
+          "name": "Contoso Ltd",
+          "email": "buyer@cust-006.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 40,
+            "unit_price": 60
+          }
+        ],
+        "total_amount": 2400,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "steps": [
+        {
+          "when": "WAITING_APPROVAL",
+          "do": "cancel",
+          "as": "olivia.ops",
+          "body": {
+            "reason": "Customer withdrew the order",
+            "compensate": true
+          }
+        }
+      ],
+      "expect": {
+        "status": "CANCELLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "manager_approval",
+          "release_inventory"
+        ]
+      }
+    },
+    {
+      "name": "fo-waiting-for-you",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "inbox"
+      ],
+      "actor": "storefront",
+      "title": "Manual review left open — decide it yourself in Approvals",
+      "payload": {
+        "order_id": "SO-1012",
+        "customer": {
+          "id": "CUST-002",
+          "name": "Globex Inc",
+          "email": "buyer@cust-002.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 10,
+            "unit_price": 60
+          }
+        ],
+        "total_amount": 600,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "WAITING_APPROVAL"
+      }
+    },
+    {
+      "name": "clr-auto-raise",
+      "workflow": "credit_limit_review",
+      "tags": [
+        "happy"
+      ],
+      "actor": "storefront",
+      "title": "Score 820, request ≤ 25000 → auto increase → LIMIT_RAISED",
+      "payload": {
+        "request_id": "CLR-1",
+        "customer": {
+          "id": "CUST-004",
+          "name": "Umbrella Group"
+        },
+        "requested_limit": 20000,
+        "reason": "new region"
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "LIMIT_RAISED",
+        "path": [
+          "erp_account",
+          "bureau_score",
+          "evaluate",
+          "update_erp",
+          "notify",
+          "limit_raised"
+        ]
+      }
+    },
+    {
+      "name": "clr-finance-approved",
+      "workflow": "credit_limit_review",
+      "tags": [
+        "happy",
+        "human"
+      ],
+      "actor": "storefront",
+      "title": "Score 700 → finance review → Frank approves → LIMIT_RAISED",
+      "payload": {
+        "request_id": "CLR-2",
+        "customer": {
+          "id": "CUST-006",
+          "name": "Contoso Ltd"
+        },
+        "requested_limit": 30000,
+        "reason": "seasonal volume"
+      },
+      "steps": [
+        {
+          "when": "WAITING_APPROVAL",
+          "do": "approve",
+          "as": "frank.finance",
+          "body": {
+            "comment": "Payment history is clean"
+          }
+        }
+      ],
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "LIMIT_RAISED",
+        "path": [
+          "erp_account",
+          "bureau_score",
+          "evaluate",
+          "finance_review",
+          "update_erp",
+          "notify",
+          "limit_raised"
+        ]
+      }
+    },
+    {
+      "name": "clr-finance-rejected",
+      "workflow": "credit_limit_review",
+      "tags": [
+        "rejection",
+        "human"
+      ],
+      "actor": "storefront",
+      "title": "Score 610 → finance review → Frank rejects → LIMIT_DENIED",
+      "payload": {
+        "request_id": "CLR-3",
+        "customer": {
+          "id": "CUST-007",
+          "name": "Fabrikam Inc"
+        },
+        "requested_limit": 20000,
+        "reason": "expansion"
+      },
+      "steps": [
+        {
+          "when": "WAITING_APPROVAL",
+          "do": "reject",
+          "as": "frank.finance",
+          "body": {
+            "comment": "Outstanding balance too high"
+          }
+        }
+      ],
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "LIMIT_DENIED",
+        "path": [
+          "erp_account",
+          "bureau_score",
+          "evaluate",
+          "finance_review",
+          "limit_denied"
+        ]
+      }
+    },
+    {
+      "name": "clr-auto-denied",
+      "workflow": "credit_limit_review",
+      "tags": [
+        "rejection"
+      ],
+      "actor": "storefront",
+      "title": "Score 420 → automatic deny → LIMIT_DENIED",
+      "payload": {
+        "request_id": "CLR-4",
+        "customer": {
+          "id": "CUST-003",
+          "name": "Initech LLC"
+        },
+        "requested_limit": 5000,
+        "reason": "expansion"
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "LIMIT_DENIED",
+        "path": [
+          "erp_account",
+          "bureau_score",
+          "evaluate",
+          "limit_denied"
+        ]
+      }
+    },
+    {
+      "name": "clr-waiting-for-you",
+      "workflow": "credit_limit_review",
+      "tags": [
+        "inbox"
+      ],
+      "actor": "storefront",
+      "title": "Finance review left open — decide it yourself in Approvals",
+      "payload": {
+        "request_id": "CLR-5",
+        "customer": {
+          "id": "CUST-002",
+          "name": "Globex Inc"
+        },
+        "requested_limit": 40000,
+        "reason": "seasonal volume"
+      },
+      "expect": {
+        "status": "WAITING_APPROVAL"
+      }
+    },
+    {
+      "name": "rs-restock-ordered",
+      "workflow": "inventory_restock",
+      "tags": [
+        "happy"
+      ],
+      "actor": "pete.planner",
+      "title": "SKU-200 below minimum → build PO → wait 5s → send to supplier → RESTOCK_ORDERED",
+      "payload": {
+        "sku": "SKU-200",
+        "min_level": 50,
+        "reorder_qty": 200,
+        "requested_by": "pete.planner"
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "RESTOCK_ORDERED",
+        "path": [
+          "stock_level",
+          "needs_restock",
+          "build_po",
+          "supplier_wait",
+          "send_po",
+          "log_po",
+          "restock_ordered"
+        ]
+      }
+    },
+    {
+      "name": "rs-stock-ok",
+      "workflow": "inventory_restock",
+      "tags": [
+        "happy"
+      ],
+      "actor": "pete.planner",
+      "title": "Plenty of SKU-400 → nothing to do → STOCK_OK",
+      "payload": {
+        "sku": "SKU-400",
+        "min_level": 50,
+        "requested_by": "pete.planner"
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "STOCK_OK",
+        "path": [
+          "stock_level",
+          "needs_restock",
+          "stock_ok"
+        ]
+      }
+    },
+    {
+      "name": "res-healthy",
+      "workflow": "resilience_demo",
+      "tags": [
+        "happy",
+        "resilience"
+      ],
+      "actor": "storefront",
+      "title": "Upstream healthy (fail_rate 0) → UPSTREAM_OK first time",
+      "payload": {
+        "customer_id": "CUST-001",
+        "fail_rate": 0
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "UPSTREAM_OK",
+        "path": [
+          "lookup_customer",
+          "flaky_call",
+          "healthy"
+        ]
+      }
+    },
+    {
+      "name": "res-flaky-retries",
+      "workflow": "resilience_demo",
+      "tags": [
+        "resilience"
+      ],
+      "actor": "storefront",
+      "title": "50% upstream failures → retries with backoff → usually UPSTREAM_OK (random)",
+      "payload": {
+        "customer_id": "CUST-001",
+        "fail_rate": 0.5
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": [
+          "UPSTREAM_OK",
+          "DEGRADED"
+        ]
+      }
+    },
+    {
+      "name": "res-fallback-degraded",
+      "workflow": "resilience_demo",
+      "tags": [
+        "resilience"
+      ],
+      "actor": "storefront",
+      "title": "Unknown customer (empty DB result) + upstream always down → fallback → DEGRADED",
+      "payload": {
+        "customer_id": "CUST-999",
+        "fail_rate": 1
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "DEGRADED",
+        "path": [
+          "lookup_customer",
+          "unknown_customer",
+          "flaky_call",
+          "fallback",
+          "degraded"
+        ]
+      }
+    }
+  ]
+}

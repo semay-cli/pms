@@ -1,0 +1,5 @@
+.env
+*.log
+pms-ui/node_modules/
+pms-ui/dist/
+.dev/

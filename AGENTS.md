@@ -1,0 +1,105 @@
+# AGENTS.md — working on this repository
+
+Instructions for AI coding agents and for human contributors. Read this before you change anything.
+Background: [TECHNICAL.md](TECHNICAL.md) (semantics) and [CODEBASE_WORKFLOW.md](CODEBASE_WORKFLOW.md) (diagrams).
+
+## 1. What this is
+
+A generic workflow and order orchestration engine. **Domain logic lives in workflow definitions, not in Go code.**
+If a request sounds like "integrate service X" or "add an approval for Y", the answer is almost always
+configuration through the UI or API, plus maybe a seed or example. Only change engine code when a *capability* is missing,
+such as a new stage type, filter or operator.
+
+## 2. Layout
+
+| Path | Language | Notes |
+|---|---|---|
+| `pms-back/` | Go module `pms` | `cmd/server` (single binary), `internal/*` (see table below), `api/openapi.yaml` (embedded) |
+| `pms-ui/` | React 19 + TS + Vite | `src/pages`, `src/builder`, `src/components`, `src/lib` |
+| `mock-services/` | Go module `pms-mocks` | `cmd/mock-rest`, `cmd/mock-soap`, `internal/common` |
+| `keycloak/realm-export.json` | | realm `pms`, imported by compose |
+| `docker-compose.yml`, `.env.example` | | full stack; `KEYCLOAK_ENABLED` toggle |
+| `go.work` | | IDE convenience only. Docker builds use `GOWORK=off` |
+
+Backend packages and their single responsibilities:
+`config` env · `db` pool and migrations · `domain` types · `store` SQL · `mapping` templates and paths · `rules` conditions ·
+`xmljson` SOAP/XML · `executor` stage types and runner · `engine` orchestration · `broker` messaging · `auth` JWT · `api` HTTP · `seed` demo data.
+
+## 3. Commands
+
+```bash
+# backend
+cd pms-back && go build ./... && go vet ./... && go test ./...
+go run ./cmd/server                       # needs Postgres; BROKER=memory avoids RabbitMQ
+
+# mocks
+cd mock-services && go vet ./... && go build ./...
+
+# frontend
+cd pms-ui && npm install && npm run typecheck && npm run build
+npm run dev                               # :5173, proxies /api to :8080 (VITE_PROXY_TARGET)
+
+# everything natively against the local DB (recommended)
+./scripts/dev.sh [--seed]                 # --seed once: demo workflows + orders; ./scripts/reset-db.sh to wipe the PMS schemas
+./scripts/fixtures.sh run [-tag happy]    # end-to-end scenarios with fake users (needs the stack running)
+
+# full stack in Docker
+docker compose up --build                 # + --profile auth for Keycloak
+```
+
+Run all of these before declaring a task done: `go vet` plus `go test` for touched Go modules, and `npm run typecheck` plus `npm run build` for UI changes.
+When engine behaviour changes, run the end-to-end fixtures against a running stack: `./scripts/dev.sh` (once `--seed`),
+then `./scripts/fixtures.sh run`. It drives fake users through 20 flows via the public API and fails with the actual stage path
+when a status or route changed. If a change is intentional, update `expect` in `pms-back/cmd/fixtures/data/scenarios.json` (see docs/FIXTURES.md).
+
+## 4. Invariants — do not break
+
+1. **Published versions are immutable.** `store.SaveDefinition` only accepts drafts, and the engine caches published versions by id. Never mutate a published version in place; create a new version.
+2. **State before messages.** Engine code fills an `outbox` inside a DB transaction and calls `flush` only after commit. Never publish inside a transaction or before commit.
+3. **Idempotent consumption.** Every claim inserts `stage_executions.trigger_msg_id` (unique). Keep new message types fenced the same way, or naturally idempotent.
+4. **run_seq fencing.** Operations that change the order's path (retry, cancel, skip) bump `orders.run_seq`. Messages carry `run_seq` and stale ones are dropped. New operations must do the same.
+5. **No I/O inside transactions.** Executors run between tx1 (claim) and tx2 (record). Don't move network calls into a tx.
+6. **Lock order.** Lock the order row first, then the task or execution (see `Decide`). Reversing it deadlocks.
+7. **Executors are pure with respect to engine state.** They get a `Request` (stage plus context) and return a `Result`. They must not touch `store`. Side effects on the order go through `Result.Effects`.
+8. **Honour `DryRun` and `MockResponse`** in every executor. The live-test panel depends on it.
+9. **SQL safety.** Database-stage templates must become bound parameters (`executor.BuildSQL`). Never string-concatenate values into SQL.
+10. **Secrets.** Variables with `is_secret` are never returned by the API. Mask auth headers and secret values in stored requests (`maskHTTP`). Never log DSNs or tokens.
+11. **Business vs infrastructure errors.** A failed external call is a `Result{Status: failed}` (routed, retried per policy). Returning a Go `error` from `HandleMessage` means *infrastructure* failure: it is redelivered and eventually dead-lettered.
+12. **Context shape is an API.** `order.*`, `steps.<key>.{status,outcome,request,response,meta,output,error,attempt,input}`, `vars.*`, `meta.*`, `fn.*` are referenced by user-authored templates. Additive changes only.
+
+## 5. Common tasks
+
+### Add a stage type
+1. `internal/executor/<name>.go`: config struct with json tags, `Type()`, `Execute()`, and optionally `Describe()`.
+2. Register it in `NewDefaultRegistry` (`executor.go`).
+3. Validation in `engine/validate.go::validateConfig`.
+4. UI: `builder/defaults.ts` (`defaultConfig`, `outcomesFor`), `builder/forms.tsx` (`ConfigForm`), `components/common.tsx` (`stageMeta`), `lib/types.ts` if needed.
+5. Document it in TECHNICAL.md §6 and the OpenAPI `Stage.type` enum.
+
+### Add a template filter or rule operator
+* Filter: `mapping/template.go` (filter switch) plus a test in `mapping_test.go`, then TECHNICAL.md §5.
+* Operator: `rules/rules.go` plus a test, `components/RuleBuilder.tsx` `OPERATORS`, then TECHNICAL.md §7.
+
+### Add an API endpoint
+`api/router.go` (route plus role guard) → `api/handlers.go` → engine or store method → `api/openapi.yaml` → `pms-ui/src/lib/api.ts` plus types.
+
+### Schema change
+Add `internal/db/migrations/000N_<name>.sql` (they run in order once, recorded in `schema_migrations`). Never edit an applied migration. Update `store` and `domain` and the TECHNICAL.md §3 table.
+
+### New integration or demo
+Prefer seed data (`internal/seed/seed.go`, `workflows.go`) plus a scenario in `cmd/fixtures/data/scenarios.json` or an exported workflow JSON over code. The server never seeds orders itself; the fixtures CLI creates them through the API. Mock data for new mocks goes in **its own schema** (`MOCK_<NAME>_SCHEMA`), created by that mock service.
+
+## 6. Conventions
+
+* Go: standard library style, `gofmt`, errors wrapped with `fmt.Errorf("…: %w", err)`, `context.Context` first, no global state outside `main`. Logging via `log/slog`.
+* JSON fields are `snake_case` everywhere (DB jsonb, API, UI types).
+* Frontend: function components and hooks, React Query for server state (`queryKey` arrays like `['order', id]`), Tailwind utility classes, UI primitives from `components/ui.tsx`, `@/` path alias, strict TS with no unused locals. React Flow is `@xyflow/react` v13: change handlers receive **changesets** (`changes.getByType('position')`), not arrays.
+* Keep the engine generic. Don't add stage types or fields named after business concepts (order, inventory, credit).
+* Docs are part of the change. Keep README, TECHNICAL, CODEBASE_WORKFLOW and OpenAPI accurate.
+
+## 7. Local environment notes
+
+* The default `DATABASE_URL` targets a local Postgres database `pms`. The engine uses schema `pms`, and mocks use `mock_rest`, `mock_soap` and `mock_lookup`.
+* Compose maps Postgres/RabbitMQ to host ports 55432/5673/15673 so it can coexist with local services.
+* With auth disabled, use `X-Dev-User: mary` and `X-Dev-Roles: approver` headers to exercise RBAC and approvals with curl.
+* Don't commit `.env` files or real credentials. Keycloak realm passwords in `realm-export.json` are demo-only.

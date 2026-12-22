@@ -1,0 +1,242 @@
+// Shared API types (mirror of the Go domain package).
+
+export type StageType = 'rest' | 'soap' | 'database' | 'decision' | 'approval' | 'automatic' | string
+
+export interface Mapping {
+  name: string
+  expression: string
+  default_value?: unknown
+}
+
+export interface RetryPolicy {
+  max_retries: number
+  backoff_ms: number
+  backoff_multiplier: number
+  max_backoff_ms: number
+  retry_all_errors?: boolean
+}
+
+export interface Stage {
+  id?: string
+  key: string
+  name: string
+  type: StageType
+  description: string
+  config: Record<string, any>
+  retry_policy: RetryPolicy
+  timeout_ms: number
+  position: { x: number; y: number }
+  sample_response?: unknown
+  inputs: Mapping[]
+  outputs: Mapping[]
+}
+
+export interface Transition {
+  id?: string
+  from_stage_key: string
+  to_stage_key: string
+  trigger: string
+  label: string
+  priority: number
+}
+
+export interface VersionSettings {
+  sample_payload?: unknown
+  compensation_stage_key?: string
+  max_steps?: number
+  required_fields?: string[]
+  ui?: unknown
+}
+
+export interface WorkflowVersion {
+  id: string
+  workflow_id: string
+  workflow_key: string
+  version: number
+  status: 'draft' | 'published' | 'archived'
+  start_stage_key: string
+  settings: VersionSettings
+  changelog: string
+  created_by: string
+  created_at: string
+  updated_at: string
+  published_by?: string
+  published_at?: string
+  stages: Stage[]
+  transitions: Transition[]
+}
+
+export interface Workflow {
+  id: string
+  key: string
+  name: string
+  description: string
+  tags: string[]
+  created_by: string
+  created_at: string
+  updated_at: string
+  latest_version: number
+  published_version: number
+  draft_version_id?: string
+}
+
+export interface Issue {
+  level: 'error' | 'warning'
+  stage_key?: string
+  message: string
+}
+
+export type OrderStatus = 'PENDING' | 'RUNNING' | 'WAITING_APPROVAL' | 'WAITING' | 'COMPLETED' | 'FAILED' | 'CANCELLED'
+
+export interface Order {
+  id: string
+  reference: string
+  external_ref?: string
+  workflow_id: string
+  version_id: string
+  workflow_key: string
+  version: number
+  status: OrderStatus
+  business_status: string
+  current_stage_key: string
+  failed_stage_key: string
+  payload: unknown
+  context?: Record<string, any>
+  metadata: Record<string, unknown>
+  run_seq: number
+  step_count: number
+  error: string
+  cancel_reason: string
+  cancelled_by: string
+  created_by: string
+  created_at: string
+  updated_at: string
+  completed_at?: string
+}
+
+export interface StageExecution {
+  id: string
+  order_id: string
+  stage_key: string
+  stage_name: string
+  stage_type: string
+  attempt: number
+  run_seq: number
+  status: string
+  outcome: string
+  input?: unknown
+  resolved_request?: unknown
+  raw_response?: { body?: unknown; meta?: Record<string, unknown>; trace?: unknown; missing_variables?: string[] }
+  output?: Record<string, unknown>
+  error: string
+  is_compensation: boolean
+  actor: string
+  started_at: string
+  finished_at?: string
+  duration_ms?: number
+}
+
+export interface DisplayField {
+  label: string
+  value: unknown
+}
+
+export interface ApprovalTask {
+  id: string
+  order_id: string
+  order_reference: string
+  workflow_key: string
+  execution_id?: string
+  stage_key: string
+  stage_name: string
+  status: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
+  approver_roles: string[]
+  title: string
+  instructions: string
+  display: DisplayField[]
+  require_comment: boolean
+  comment: string
+  decided_by: string
+  decided_at?: string
+  due_at?: string
+  created_at: string
+}
+
+export interface OrderEvent {
+  id: number
+  order_id: string
+  type: string
+  stage_key: string
+  message: string
+  actor: string
+  data?: unknown
+  created_at: string
+}
+
+export interface Connection {
+  id: string
+  name: string
+  driver: 'postgres' | 'mysql'
+  dsn?: string
+  read_only: boolean
+  description: string
+}
+
+export interface Variable {
+  id: string
+  key: string
+  value: string
+  is_secret: boolean
+  description: string
+}
+
+export interface Principal {
+  sub: string
+  username: string
+  email: string
+  name: string
+  roles: string[]
+}
+
+export interface StageTypeInfo {
+  type: string
+  label: string
+  description: string
+  outcomes: string[]
+}
+
+export interface TestResult {
+  status: 'completed' | 'failed' | 'waiting_approval' | 'waiting'
+  outcome: string
+  request?: unknown
+  response?: unknown
+  meta?: Record<string, unknown>
+  output?: Record<string, unknown>
+  error?: string
+  retryable: boolean
+  missing_variables?: string[]
+  trace?: unknown
+  approval?: unknown
+  wait_ms?: number
+  effects?: unknown
+  input: Record<string, unknown>
+  next_stage?: string
+  context: Record<string, unknown>
+}
+
+export interface KV {
+  key: string
+  value: string
+  enabled?: boolean
+}
+
+export interface Condition {
+  type?: 'group' | 'rule'
+  logic?: 'AND' | 'OR'
+  not?: boolean
+  conditions?: Condition[]
+  left?: string
+  operator?: string
+  right?: string
+  right_type?: 'value' | 'path'
+}

@@ -1,0 +1,48 @@
+{
+  "_comment": "Fake users that act on the system. With KEYCLOAK_ENABLED=false the fixtures CLI impersonates them via X-Dev-User / X-Dev-Roles headers; with Keycloak it logs in as them (same users exist in keycloak/realm-export.json). Demo passwords only.",
+  "personas": [
+    {
+      "username": "wendy.admin",
+      "name": "Wendy Admin",
+      "roles": ["workflow_admin", "approver", "operator"],
+      "password": "wendy123",
+      "description": "Workflow designer. Builds and publishes workflows, edits variables/connections, runs the seed."
+    },
+    {
+      "username": "olivia.ops",
+      "name": "Olivia Ops",
+      "roles": ["operator"],
+      "password": "olivia123",
+      "description": "Operations. Watches orders, retries failures (with payload fixes), cancels, skips stages."
+    },
+    {
+      "username": "mary.manager",
+      "name": "Mary Manager",
+      "roles": ["approver"],
+      "password": "mary123",
+      "description": "Sales manager. Approves or rejects orders that need manual review."
+    },
+    {
+      "username": "frank.finance",
+      "name": "Frank Finance",
+      "roles": ["approver"],
+      "password": "frank123",
+      "description": "Finance. Decides credit-limit increase requests."
+    },
+    {
+      "username": "pete.planner",
+      "name": "Pete Planner",
+      "roles": ["operator"],
+      "password": "pete123",
+      "description": "Inventory planner. Starts restock checks."
+    },
+    {
+      "username": "storefront",
+      "name": "Storefront (machine client)",
+      "roles": ["api_client"],
+      "client_id": "pms-api",
+      "client_secret": "pms-api-secret",
+      "description": "The external shop system. Initiates orders through /api/v1/orders/initiate (client_credentials in Keycloak mode)."
+    }
+  ]
+}

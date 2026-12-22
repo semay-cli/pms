@@ -1,0 +1,142 @@
+import { useEffect, useState } from 'react'
+import { Link, useNavigate, useSearchParams } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
+import { Plus, RefreshCw, Search } from 'lucide-react'
+import { toast } from 'sonner'
+import { api } from '@/lib/api'
+import { useAuth } from '@/lib/auth'
+import { Button, Card, Dialog, Empty, Field, Input, PageHeader, Select, Textarea } from '@/components/ui'
+import { StatusBadge } from '@/components/common'
+import { fmtAgo, fmtDate, pretty, tryParse } from '@/lib/utils'
+
+const STATUSES = ['', 'PENDING', 'RUNNING', 'WAITING_APPROVAL', 'WAITING', 'COMPLETED', 'FAILED', 'CANCELLED']
+
+export function Orders() {
+  const [params, setParams] = useSearchParams()
+  const { hasRole } = useAuth()
+  const status = params.get('status') ?? ''
+  const workflow = params.get('workflow') ?? ''
+  const [q, setQ] = useState(params.get('q') ?? '')
+  const [page, setPage] = useState(0)
+  const [open, setOpen] = useState(false)
+  const { data: workflows } = useQuery({ queryKey: ['workflows'], queryFn: api.workflows })
+  const { data, refetch, isFetching } = useQuery({
+    queryKey: ['orders', status, workflow, params.get('q'), page],
+    queryFn: () => api.orders({ status, workflow, q: params.get('q') ?? '', limit: 25, offset: page * 25 }),
+    refetchInterval: 4000,
+  })
+  const setParam = (k: string, v: string) => {
+    const p = new URLSearchParams(params)
+    if (v) p.set(k, v); else p.delete(k)
+    setParams(p)
+    setPage(0)
+  }
+  return (
+    <div className="mx-auto max-w-7xl p-6">
+      <PageHeader title="Orders" subtitle="Every order instance, its live status and current stage"
+        actions={hasRole('operator', 'api_client') && <Button variant="primary" onClick={() => setOpen(true)}><Plus className="h-4 w-4" />New order</Button>} />
+      <Card>
+        <div className="flex flex-wrap items-center gap-2 border-b border-slate-100 p-3">
+          <form className="relative" onSubmit={(e) => { e.preventDefault(); setParam('q', q) }}>
+            <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-slate-400" />
+            <Input value={q} onChange={(e) => setQ(e.target.value)} placeholder="Reference, external ref or id" className="w-72 pl-8" />
+          </form>
+          <Select value={status} onChange={(e) => setParam('status', e.target.value)} className="w-48">
+            {STATUSES.map((s) => <option key={s} value={s}>{s ? s.replace('_', ' ') : 'All statuses'}</option>)}
+          </Select>
+          <Select value={workflow} onChange={(e) => setParam('workflow', e.target.value)} className="w-56">
+            <option value="">All workflows</option>
+            {workflows?.map((w) => <option key={w.id} value={w.key}>{w.name}</option>)}
+          </Select>
+          <Button variant="ghost" size="icon" onClick={() => refetch()}><RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} /></Button>
+          <span className="ml-auto text-xs text-slate-500">{data?.total ?? 0} orders</span>
+        </div>
+        <table className="w-full text-sm">
+          <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
+            <tr><th className="px-4 py-2">Reference</th><th className="px-3 py-2">Workflow</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Business status</th><th className="px-3 py-2">Current stage</th><th className="px-3 py-2">External ref</th><th className="px-4 py-2 text-right">Created</th></tr>
+          </thead>
+          <tbody className="divide-y divide-slate-100">
+            {data?.items.map((o) => (
+              <tr key={o.id} className="hover:bg-slate-50">
+                <td className="px-4 py-2"><Link to={`/orders/${o.id}`} className="font-mono text-xs font-medium text-indigo-700">{o.reference}</Link></td>
+                <td className="px-3 py-2 text-xs">{o.workflow_key} <span className="text-slate-400">v{o.version}</span></td>
+                <td className="px-3 py-2"><StatusBadge status={o.status} /></td>
+                <td className="px-3 py-2 text-xs text-slate-600">{o.business_status || '—'}</td>
+                <td className="px-3 py-2 font-mono text-xs text-slate-600">{o.current_stage_key}{o.error && <div className="max-w-xs truncate font-sans text-[11px] text-rose-600" title={o.error}>{o.error}</div>}</td>
+                <td className="px-3 py-2 font-mono text-xs text-slate-500">{o.external_ref ?? '—'}</td>
+                <td className="px-4 py-2 text-right text-xs text-slate-500" title={fmtDate(o.created_at)}>{fmtAgo(o.created_at)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+        {data?.items.length === 0 && <Empty title="No orders match">Start one with “New order” or POST /api/v1/orders/initiate.</Empty>}
+        {(data?.total ?? 0) > 25 && (
+          <div className="flex items-center justify-end gap-2 border-t border-slate-100 p-2 text-xs">
+            <Button size="sm" variant="outline" disabled={page === 0} onClick={() => setPage(page - 1)}>Previous</Button>
+            <span>Page {page + 1} / {Math.ceil((data?.total ?? 0) / 25)}</span>
+            <Button size="sm" variant="outline" disabled={(page + 1) * 25 >= (data?.total ?? 0)} onClick={() => setPage(page + 1)}>Next</Button>
+          </div>
+        )}
+      </Card>
+      {open && <NewOrderDialog onClose={() => setOpen(false)} />}
+    </div>
+  )
+}
+
+function NewOrderDialog({ onClose }: { onClose: () => void }) {
+  const nav = useNavigate()
+  const { data: workflows } = useQuery({ queryKey: ['workflows'], queryFn: api.workflows })
+  const published = workflows?.filter((w) => w.published_version > 0) ?? []
+  const [key, setKey] = useState('')
+  const [version, setVersion] = useState('')
+  const [payload, setPayload] = useState('{}')
+  const [extRef, setExtRef] = useState('')
+  const [idem, setIdem] = useState('')
+  const [busy, setBusy] = useState(false)
+  const wf = published.find((w) => w.key === key)
+
+  useEffect(() => {
+    if (!key && published.length) setKey(published[0].key)
+  }, [published, key])
+  useEffect(() => {
+    if (!wf) return
+    api.versions(wf.id).then((vs) => {
+      const v = vs.find((x) => x.status === 'published')
+      if (v) api.version(v.id).then((full) => setPayload(pretty(full.settings.sample_payload ?? {})))
+    })
+  }, [wf])
+
+  const submit = async () => {
+    const p = tryParse(payload)
+    if (!p.ok) return toast.error(`Payload: ${p.error}`)
+    setBusy(true)
+    try {
+      const r = await api.initiate({ workflow_key: key, version: version ? Number(version) : undefined, payload: p.value ?? {}, external_ref: extRef || undefined }, idem || undefined)
+      toast.success(`Order ${r.reference} initiated`)
+      nav(`/orders/${r.order_id}`)
+    } catch (e: any) {
+      toast.error(e.message)
+    } finally {
+      setBusy(false)
+    }
+  }
+  return (
+    <Dialog open wide onClose={onClose} title="Initiate order"
+      footer={<><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="primary" loading={busy} onClick={submit} disabled={!key}>Initiate</Button></>}>
+      <div className="grid gap-3 md:grid-cols-[1fr_2fr]">
+        <div className="space-y-3">
+          <Field label="Workflow">
+            <Select value={key} onChange={(e) => setKey(e.target.value)}>
+              {published.map((w) => <option key={w.id} value={w.key}>{w.name}</option>)}
+            </Select>
+          </Field>
+          <Field label="Version" hint="blank = latest published"><Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder={wf ? `${wf.published_version}` : ''} /></Field>
+          <Field label="External reference"><Input value={extRef} onChange={(e) => setExtRef(e.target.value)} placeholder="e.g. ERP-12345" /></Field>
+          <Field label="Idempotency key" hint="optional"><Input value={idem} onChange={(e) => setIdem(e.target.value)} /></Field>
+          <p className="text-[11px] text-slate-500">Equivalent API call: <code>POST /api/v1/orders/initiate</code> with <code>{'{workflow_key, payload}'}</code>.</p>
+        </div>
+        <Field label="Payload (JSON)"><Textarea rows={20} value={payload} onChange={(e) => setPayload(e.target.value)} /></Field>
+      </div>
+    </Dialog>
+  )
+}
