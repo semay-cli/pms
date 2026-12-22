@@ -5,13 +5,15 @@ package main
 import (
 	"context"
 	"errors"
-	"log/slog"
+	"fmt"
 	"net/http"
 	"os"
 	"os/signal"
 	"strings"
 	"syscall"
 	"time"
+
+	"go.uber.org/zap"
 
 	pmsapi "pms/api"
 	"pms/internal/api"
@@ -21,28 +23,51 @@ import (
 	"pms/internal/db"
 	"pms/internal/engine"
 	"pms/internal/executor"
+	"pms/internal/logging"
 	"pms/internal/seed"
 	"pms/internal/store"
 )
 
 func main() {
 	cfg := config.Load()
-	level := slog.LevelInfo
-	if os.Getenv("LOG_LEVEL") == "debug" {
-		level = slog.LevelDebug
+	lc := cfg.Log
+	log, flush, err := logging.New(logging.Config{Level: lc.Level, Outputs: lc.Outputs, Format: lc.Format, File: lc.File,
+		FileFormat: lc.FileFormat, MaxSizeMB: lc.MaxSizeMB, MaxBackups: lc.MaxBackups, MaxAgeDays: lc.MaxAgeDays, Compress: lc.Compress,
+		Service: "pms-server", Env: cfg.AppEnv})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "logging:", err)
+		os.Exit(2)
 	}
-	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: level})))
+	// zap.L() for the few startup-only packages (auth, db, seed); the
+	// standard library logger (used by some dependencies) goes to zap too.
+	zap.ReplaceGlobals(log)
+	undoStd := zap.RedirectStdLog(log.Named("stdlib"))
+	log.Info("logging configured", zap.Strings("outputs", lc.Outputs), zap.String("level", lc.Level), zap.String("format", lc.Format),
+		zap.String("file", map[bool]string{true: lc.File}[contains(lc.Outputs, "file")]))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	if err := run(ctx, cfg); err != nil {
-		slog.Error("fatal", "err", err)
+	err = run(ctx, cfg, log)
+	stop()
+	if err != nil {
+		log.Error("fatal", zap.Error(err))
+	}
+	undoStd()
+	flush()
+	if err != nil {
 		os.Exit(1)
 	}
 }
 
-func run(ctx context.Context, cfg config.Config) error {
+func contains(list []string, v string) bool {
+	for _, x := range list {
+		if x == v {
+			return true
+		}
+	}
+	return false
+}
+
+func run(ctx context.Context, cfg config.Config, log *zap.Logger) error {
 	pool, err := db.Connect(ctx, cfg.DatabaseURL, cfg.DBSchema)
 	if err != nil {
 		return err
@@ -56,19 +81,19 @@ func run(ctx context.Context, cfg config.Config) error {
 	st := store.New(pool)
 	if cfg.SeedDemo {
 		if err := seed.Run(ctx, st, cfg); err != nil {
-			slog.Warn("demo seed failed", "err", err)
+			log.Warn("demo seed failed", zap.Error(err))
 		}
 	}
 
 	var b broker.Broker
 	switch strings.ToLower(cfg.Broker) {
 	case "memory":
-		b = broker.NewMemory()
+		b = broker.NewMemory(log)
 		if cfg.Mode != "all" {
-			slog.Warn("BROKER=memory only works with APP_MODE=all (single process)")
+			log.Warn("BROKER=memory only works with APP_MODE=all (single process)")
 		}
 	default:
-		rb, err := broker.NewRabbit(ctx, cfg.RabbitURL, cfg.RabbitPrefix)
+		rb, err := broker.NewRabbit(ctx, cfg.RabbitURL, cfg.RabbitPrefix, log)
 		if err != nil {
 			return err
 		}
@@ -84,11 +109,13 @@ func run(ctx context.Context, cfg config.Config) error {
 	}
 	runner := &executor.Runner{Registry: executor.NewDefaultRegistry(deps), Deps: deps}
 	eng := engine.New(st, b, runner)
+	eng.Log = log.Named("engine")
+	eng.DefaultChannel, eng.ChannelRequired = cfg.DefaultChannel, cfg.ChannelRequired
 
 	errCh := make(chan error, 2)
 	if cfg.Mode == "all" || cfg.Mode == "worker" {
 		go func() {
-			slog.Info("worker started", "concurrency", cfg.WorkerConcurrency, "broker", cfg.Broker)
+			log.Info("worker started", zap.Int("concurrency", cfg.WorkerConcurrency), zap.String("broker", cfg.Broker))
 			errCh <- b.Consume(ctx, eng.HandleMessage, cfg.WorkerConcurrency)
 		}()
 	}
@@ -99,11 +126,13 @@ func run(ctx context.Context, cfg config.Config) error {
 		if err != nil {
 			return err
 		}
-		srv := &api.Server{Cfg: cfg, Store: st, Engine: eng, Auth: a, Broker: b, OpenAPI: pmsapi.OpenAPISpec}
+		srv := &api.Server{Cfg: cfg, Store: st, Engine: eng, Auth: a, Broker: b, OpenAPI: pmsapi.OpenAPISpec, Log: log.Named("http")}
+		go purgeIdempotencyKeys(ctx, st, log)
 		fapp := srv.App()
 		app = fapp
 		go func() {
-			slog.Info("http listening", "addr", cfg.HTTPAddr, "keycloak_enabled", cfg.Keycloak.Enabled)
+			log.Info("http listening", zap.String("addr", cfg.HTTPAddr), zap.Bool("keycloak_enabled", cfg.Keycloak.Enabled),
+				zap.String("default_channel", cfg.DefaultChannel), zap.Bool("channel_required", cfg.ChannelRequired))
 			if err := fapp.Listen(cfg.HTTPAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
@@ -112,7 +141,7 @@ func run(ctx context.Context, cfg config.Config) error {
 
 	select {
 	case <-ctx.Done():
-		slog.Info("shutting down")
+		log.Info("shutting down")
 	case err := <-errCh:
 		if err != nil {
 			return err
@@ -122,4 +151,22 @@ func run(ctx context.Context, cfg config.Config) error {
 		_ = app.ShutdownWithTimeout(10 * time.Second)
 	}
 	return nil
+}
+
+// purgeIdempotencyKeys deletes expired Idempotency-Key records hourly.
+func purgeIdempotencyKeys(ctx context.Context, st *store.Store, log *zap.Logger) {
+	t := time.NewTicker(time.Hour)
+	defer t.Stop()
+	for {
+		if n, err := st.PurgeIdempotencyKeys(ctx); err != nil && ctx.Err() == nil {
+			log.Warn("purge idempotency keys failed", zap.Error(err))
+		} else if n > 0 {
+			log.Info("purged expired idempotency keys", zap.Int64("count", n))
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+		}
+	}
 }

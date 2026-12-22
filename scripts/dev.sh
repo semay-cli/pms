@@ -40,7 +40,8 @@ export MOCK_DB_DSN="${MOCK_DB_DSN:-$DATABASE_URL}"
 "$ROOT/.dev/bin/mock-rest" >"$LOGS/mock-rest.log" 2>&1 & pids+=($!)
 "$ROOT/.dev/bin/mock-soap" >"$LOGS/mock-soap.log" 2>&1 & pids+=($!)
 sleep 1
-(cd pms-back && "$ROOT/.dev/bin/pms-server") >"$LOGS/backend.log" 2>&1 & pids+=($!)
+# LOG_OUTPUT=stdout,file in .env also writes rotated JSON logs to .dev/logs/pms-server.json.log
+(cd pms-back && LOG_FILE="$LOGS/pms-server.json.log" "$ROOT/.dev/bin/pms-server") >"$LOGS/backend.log" 2>&1 & pids+=($!)
 (cd pms-ui && npx vite --port 5173 --strictPort) >"$LOGS/ui.log" 2>&1 & pids+=($!)
 
 for i in $(seq 1 30); do curl -sf localhost:8080/api/v1/health >/dev/null && break; sleep 1; done

@@ -29,6 +29,10 @@ export interface Stage {
   sample_response?: unknown
   inputs: Mapping[]
   outputs: Mapping[]
+  /** false = operators cannot skip this stage (default true) */
+  skippable?: boolean
+  /** false = no automatic retries and no manual retry/resume of this stage (default true) */
+  retryable?: boolean
 }
 
 export interface Transition {
@@ -92,6 +96,7 @@ export interface Order {
   id: string
   reference: string
   external_ref?: string
+  channel: string
   workflow_id: string
   version_id: string
   workflow_key: string
@@ -180,6 +185,26 @@ export interface Connection {
   dsn?: string
   read_only: boolean
   description: string
+}
+
+export interface Channel {
+  id: string
+  key: string
+  name: string
+  description: string
+  enabled: boolean
+  /** empty = any workflow */
+  allowed_workflows: string[]
+  created_at: string
+  updated_at: string
+}
+
+export interface StageRef {
+  key: string
+  name: string
+  type: string
+  skippable: boolean
+  retryable: boolean
 }
 
 export interface Variable {

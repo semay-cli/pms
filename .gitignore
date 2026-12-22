@@ -3,3 +3,6 @@
 pms-ui/node_modules/
 pms-ui/dist/
 .dev/
+
+# server log files (LOG_OUTPUT=file)
+logs/

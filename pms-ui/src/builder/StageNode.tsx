@@ -54,7 +54,9 @@ export function StageNode({ data, selected }: NodeProps<StageFlowNode>) {
         {isStart && <span className="flex items-center gap-0.5 rounded bg-indigo-600 px-1.5 py-px text-[9.5px] font-medium text-white"><Flag className="h-2.5 w-2.5" />start</span>}
         {isCompensation && <span className="flex items-center gap-0.5 rounded bg-slate-700 px-1.5 py-px text-[9.5px] font-medium text-white"><Undo2 className="h-2.5 w-2.5" />compensation</span>}
         {stage.outputs.length > 0 && <span className="rounded bg-slate-100 px-1.5 py-px text-[9.5px] text-slate-500">{stage.outputs.length} out</span>}
-        {stage.retry_policy.max_retries > 0 && <span className="rounded bg-slate-100 px-1.5 py-px text-[9.5px] text-slate-500">retry ×{stage.retry_policy.max_retries}</span>}
+        {stage.retryable !== false && stage.retry_policy.max_retries > 0 && <span className="rounded bg-slate-100 px-1.5 py-px text-[9.5px] text-slate-500">retry ×{stage.retry_policy.max_retries}</span>}
+        {stage.retryable === false && <span title="Not retryable: no automatic or manual retries" className="rounded bg-amber-100 px-1.5 py-px text-[9.5px] text-amber-800">no retry</span>}
+        {stage.skippable === false && <span title="Operators cannot skip this stage" className="rounded bg-amber-100 px-1.5 py-px text-[9.5px] text-amber-800">no skip</span>}
         {issues > 0 && <span className="flex items-center gap-0.5 rounded bg-rose-100 px-1.5 py-px text-[9.5px] text-rose-700"><AlertTriangle className="h-2.5 w-2.5" />{issues}</span>}
         {status && <span className="ml-auto rounded bg-white/80 px-1.5 py-px text-[9.5px] font-semibold text-slate-700 ring-1 ring-slate-200">{status.replace('_', ' ')}{attempts && attempts > 1 ? ` ×${attempts}` : ''}</span>}
         {status === 'WAITING_APPROVAL' && <ShieldAlert className="h-3.5 w-3.5 text-amber-600" />}

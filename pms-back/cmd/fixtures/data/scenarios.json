@@ -856,6 +856,269 @@
           "degraded"
         ]
       }
+    },
+    {
+      "name": "gp-paid-mobile",
+      "workflow": "guarded_payment",
+      "tags": [
+        "happy",
+        "channels",
+        "operator-controls"
+      ],
+      "actor": "storefront",
+      "channel": "mobile",
+      "title": "Mobile app pays 120 EUR → capture → receipt → PAID (channel mobile in meta.channel)",
+      "payload": {
+        "amount": 120,
+        "currency": "EUR",
+        "simulate_status": 200,
+        "email": "buyer@mobile.test"
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "PAID",
+        "path": [
+          "capture_payment",
+          "send_receipt",
+          "paid"
+        ]
+      }
+    },
+    {
+      "name": "gp-capture-locked",
+      "workflow": "guarded_payment",
+      "tags": [
+        "failure",
+        "operator-controls"
+      ],
+      "actor": "storefront",
+      "channel": "web",
+      "title": "Payment provider 503 → no automatic retry (not retryable) → FAILED; Olivia's retry and skip are both refused (409)",
+      "payload": {
+        "amount": 80,
+        "simulate_status": 503
+      },
+      "steps": [
+        {
+          "when": "FAILED",
+          "do": "retry",
+          "as": "olivia.ops",
+          "expect_error": 409
+        },
+        {
+          "when": "FAILED",
+          "do": "skip",
+          "as": "olivia.ops",
+          "body": {
+            "reason": "try to bypass"
+          },
+          "expect_error": 409
+        }
+      ],
+      "expect": {
+        "status": "FAILED",
+        "path": [
+          "capture_payment"
+        ]
+      }
+    },
+    {
+      "name": "ch-partner-order",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy",
+        "channels",
+        "idempotency"
+      ],
+      "actor": "storefront",
+      "title": "Partner API places a GOLD order (partner may start order_fulfillment); re-sending the same key returns the same order",
+      "payload": {
+        "order_id": "SO-2001",
+        "customer": {
+          "id": "CUST-001",
+          "name": "Acme Corp",
+          "email": "buyer@cust-001.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 2,
+            "unit_price": 49.5
+          }
+        ],
+        "total_amount": 99.0,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      },
+      "channel": "partner",
+      "replay": {}
+    },
+    {
+      "name": "ch-partner-not-allowed",
+      "workflow": "inventory_restock",
+      "tags": [
+        "channels",
+        "rejection"
+      ],
+      "actor": "storefront",
+      "channel": "partner",
+      "title": "Partner tries to start inventory_restock → 422 (channel limited to order_fulfillment, credit_limit_review)",
+      "payload": {
+        "sku": "SKU-300"
+      },
+      "expect": {
+        "rejected": 422,
+        "error_contains": "may not initiate"
+      }
+    },
+    {
+      "name": "ch-disabled",
+      "workflow": "resilience_demo",
+      "tags": [
+        "channels",
+        "rejection"
+      ],
+      "actor": "storefront",
+      "channel": "legacy_pos",
+      "title": "Disabled channel legacy_pos → 422",
+      "payload": {
+        "customer_id": "CUST-001",
+        "fail_rate": 0
+      },
+      "expect": {
+        "rejected": 422,
+        "error_contains": "disabled"
+      }
+    },
+    {
+      "name": "ch-unknown",
+      "workflow": "resilience_demo",
+      "tags": [
+        "channels",
+        "rejection"
+      ],
+      "actor": "storefront",
+      "channel": "fax",
+      "title": "Unknown channel fax → 422",
+      "payload": {
+        "customer_id": "CUST-001",
+        "fail_rate": 0
+      },
+      "expect": {
+        "rejected": 422,
+        "error_contains": "unknown channel"
+      }
+    },
+    {
+      "name": "idem-key-reused",
+      "workflow": "resilience_demo",
+      "tags": [
+        "idempotency",
+        "resilience"
+      ],
+      "actor": "storefront",
+      "title": "Same idempotency key re-sent with a different payload → 422; the first order still completes",
+      "payload": {
+        "customer_id": "CUST-001",
+        "fail_rate": 0
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "UPSTREAM_OK",
+        "path": [
+          "lookup_customer",
+          "flaky_call",
+          "healthy"
+        ]
+      },
+      "replay": {
+        "payload": {
+          "customer_id": "CUST-001",
+          "fail_rate": 0.9
+        },
+        "status": 422
+      }
+    },
+    {
+      "name": "ops-idempotent-retry",
+      "workflow": "order_fulfillment",
+      "tags": [
+        "happy",
+        "failure",
+        "idempotency"
+      ],
+      "actor": "storefront",
+      "title": "SOAP fault → FAILED → Olivia's retry is sent twice with one Idempotency-Key → executed once, second answer replayed → FULFILLED",
+      "payload": {
+        "order_id": "SO-2002",
+        "customer": {
+          "id": "CUST-666",
+          "name": "Acme Corp (typo in id)",
+          "email": "buyer@cust-666.test"
+        },
+        "items": [
+          {
+            "sku": "SKU-100",
+            "quantity": 1,
+            "unit_price": 49.5
+          }
+        ],
+        "total_amount": 49.5,
+        "currency": "USD",
+        "shipping": {
+          "address": "1 Main St",
+          "city": "Springfield",
+          "country": "US"
+        }
+      },
+      "steps": [
+        {
+          "when": "FAILED",
+          "do": "retry",
+          "as": "olivia.ops",
+          "body": {
+            "payload_overrides": {
+              "customer": {
+                "id": "CUST-001"
+              }
+            }
+          },
+          "repeat": true
+        }
+      ],
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "FULFILLED",
+        "path": [
+          "order_received",
+          "check_inventory",
+          "credit_check",
+          "customer_tier",
+          "risk_decision",
+          "fulfill_order",
+          "notify_customer",
+          "mark_fulfilled"
+        ]
+      },
+      "channel": "mobile"
     }
   ]
 }

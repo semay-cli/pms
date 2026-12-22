@@ -98,13 +98,19 @@ export function OrderDetail() {
             {' · '}current stage <code>{data?.current_stage?.name ?? order.current_stage_key}</code>
             {' · '}run #{order.run_seq} · {order.step_count} steps · created {fmtDate(order.created_at)} by {order.created_by}
             {order.external_ref && <> · ext <code>{order.external_ref}</code></>}
+            {' · '}channel <Badge tone="blue">{order.channel}</Badge>
           </div>
         </div>
         {canOperate && (
           <div className="flex gap-1.5">
             {(order.status === 'FAILED' || order.status === 'CANCELLED' || order.status === 'COMPLETED' || stalled) && <Button size="sm" variant="primary" onClick={() => setDialog('retry')}><RotateCcw className="h-3.5 w-3.5" />Retry</Button>}
-            {stalled && <Button size="sm" variant="outline" onClick={() => api.resume(order.id).then(() => { toast.success('Resumed'); refresh() }).catch((e) => toast.error(e.message))}><Play className="h-3.5 w-3.5" />Resume</Button>}
-            {(order.status === 'FAILED' || order.status === 'WAITING_APPROVAL') && hasRole('operator') && <Button size="sm" variant="outline" onClick={() => setDialog('skip')}><FastForward className="h-3.5 w-3.5" />Skip stage</Button>}
+            {stalled && <Button size="sm" variant="outline" disabled={data?.current_stage?.retryable === false} title={data?.current_stage?.retryable === false ? 'The current stage is configured as not retryable' : undefined}
+              onClick={() => api.resume(order.id).then(() => { toast.success('Resumed'); refresh() }).catch((e) => toast.error(e.message))}><Play className="h-3.5 w-3.5" />Resume</Button>}
+            {(order.status === 'FAILED' || order.status === 'WAITING_APPROVAL') && hasRole('operator') && (() => {
+              const target = order.failed_stage_key ? data?.failed_stage : data?.current_stage
+              const blocked = target?.skippable === false
+              return <Button size="sm" variant="outline" disabled={blocked} title={blocked ? `${target?.name} is configured as not skippable` : undefined} onClick={() => setDialog('skip')}><FastForward className="h-3.5 w-3.5" />Skip stage</Button>
+            })()}
             {!isTerminal(order.status) && <Button size="sm" variant="danger" onClick={() => setDialog('cancel')}><Ban className="h-3.5 w-3.5" />Cancel</Button>}
           </div>
         )}
@@ -195,7 +201,8 @@ export function OrderDetail() {
         </div>
       )}
 
-      {dialog === 'retry' && <RetryDialog orderId={order.id} stages={version?.stages.map((s) => s.key) ?? []} defaultStage={order.failed_stage_key || order.current_stage_key} force={!isTerminal(order.status)} onClose={() => setDialog(null)} onDone={refresh} />}
+      {dialog === 'retry' && <RetryDialog orderId={order.id} stages={version?.stages.filter((s) => s.retryable !== false).map((s) => s.key) ?? []}
+        blocked={version?.stages.filter((s) => s.retryable === false).map((s) => s.key) ?? []} defaultStage={order.failed_stage_key || order.current_stage_key} force={!isTerminal(order.status)} onClose={() => setDialog(null)} onDone={refresh} />}
       {dialog === 'cancel' && <CancelDialog orderId={order.id} hasCompensation={!!version?.settings.compensation_stage_key} onClose={() => setDialog(null)} onDone={refresh} />}
       {dialog === 'skip' && <SkipDialog orderId={order.id} stage={version?.stages.find((s) => s.key === (order.failed_stage_key || order.current_stage_key))} onClose={() => setDialog(null)} onDone={refresh} />}
     </div>
@@ -229,8 +236,8 @@ function ExecutionInspector({ e }: { e: StageExecution }) {
   )
 }
 
-function RetryDialog({ orderId, stages, defaultStage, force, onClose, onDone }: { orderId: string; stages: string[]; defaultStage: string; force: boolean; onClose: () => void; onDone: () => void }) {
-  const [stage, setStage] = useState(defaultStage)
+function RetryDialog({ orderId, stages, blocked, defaultStage, force, onClose, onDone }: { orderId: string; stages: string[]; blocked: string[]; defaultStage: string; force: boolean; onClose: () => void; onDone: () => void }) {
+  const [stage, setStage] = useState(stages.includes(defaultStage) ? defaultStage : (stages[0] ?? ''))
   const [overrides, setOverrides] = useState('')
   const [busy, setBusy] = useState(false)
   const submit = async () => {
@@ -252,6 +259,7 @@ function RetryDialog({ orderId, stages, defaultStage, force, onClose, onDone }: 
     <Dialog open onClose={onClose} title="Retry order" footer={<><Button variant="outline" onClick={onClose}>Cancel</Button><Button variant="primary" loading={busy} onClick={submit}>Retry</Button></>}>
       <div className="space-y-3">
         <Field label="Restart from stage"><Select value={stage} onChange={(e) => setStage(e.target.value)}>{stages.map((s) => <option key={s}>{s}</option>)}</Select></Field>
+        {blocked.length > 0 && <p className="text-[11px] text-amber-700">Not retryable (cannot restart from): {blocked.map((b) => <code key={b} className="mr-1">{b}</code>)}{blocked.includes(defaultStage) && <> — the failed stage is one of them; skip it (if skippable), cancel, or restart from an earlier stage.</>}</p>}
         <Field label="Payload overrides (deep-merged into order.*)" hint="optional JSON"><Textarea rows={6} value={overrides} onChange={(e) => setOverrides(e.target.value)} placeholder='{"customer": {"id": "CUST-001"}}' /></Field>
         <p className="text-[11px] text-slate-500">Starts a new run: queued messages of the previous run are discarded, step outputs from earlier stages are kept in the context.</p>
       </div>

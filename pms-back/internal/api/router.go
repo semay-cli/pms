@@ -5,7 +5,6 @@ package api
 
 import (
 	"errors"
-	"log/slog"
 	"strings"
 	"time"
 
@@ -13,12 +12,15 @@ import (
 	"github.com/gofiber/fiber/v2/middleware/cors"
 	"github.com/gofiber/fiber/v2/middleware/recover"
 	"github.com/gofiber/fiber/v2/middleware/requestid"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	"pms/internal/auth"
 	"pms/internal/broker"
 	"pms/internal/config"
 	"pms/internal/domain"
 	"pms/internal/engine"
+	"pms/internal/logging"
 	"pms/internal/store"
 )
 
@@ -30,30 +32,31 @@ type Server struct {
 	Broker broker.Broker
 	// OpenAPI spec bytes served at /api/openapi.yaml
 	OpenAPI []byte
+	Log     *zap.Logger
 }
 
 func (s *Server) App() *fiber.App {
+	if s.Log == nil {
+		s.Log = zap.NewNop()
+	}
 	app := fiber.New(fiber.Config{
-		AppName:      "pms-workflow-engine",
-		ErrorHandler: errorHandler,
-		BodyLimit:    20 << 20,
-		ReadTimeout:  60 * time.Second,
+		AppName:               "pms-workflow-engine",
+		DisableStartupMessage: true, // "http listening" is logged instead
+		ErrorHandler:          errorHandler,
+		BodyLimit:             20 << 20,
+		ReadTimeout:           60 * time.Second,
 	})
-	app.Use(recover.New())
-	app.Use(requestid.New())
+	app.Use(requestid.New()) // X-Request-ID: taken from the caller or generated, echoed back
+	app.Use(s.requestLogger())
+	app.Use(recover.New(recover.Config{EnableStackTrace: true, StackTraceHandler: func(c *fiber.Ctx, e any) {
+		logging.From(c.Context(), s.Log).Error("panic in handler", zap.Any("panic", e), zap.Stack("stack"))
+	}}))
 	app.Use(cors.New(cors.Config{
-		AllowOrigins: s.Cfg.CORSOrigins,
-		AllowHeaders: "Origin, Content-Type, Accept, Authorization, X-Dev-User, X-Dev-Roles, Idempotency-Key",
-		AllowMethods: "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+		AllowOrigins:  s.Cfg.CORSOrigins,
+		AllowHeaders:  "Origin, Content-Type, Accept, Authorization, X-Dev-User, X-Dev-Roles, Idempotency-Key, X-Channel, X-Request-ID",
+		AllowMethods:  "GET,POST,PUT,PATCH,DELETE,OPTIONS",
+		ExposeHeaders: "X-Request-ID, Idempotent-Replayed",
 	}))
-	app.Use(func(c *fiber.Ctx) error {
-		start := time.Now()
-		err := c.Next()
-		if !strings.HasPrefix(c.Path(), "/api/v1/health") {
-			slog.Debug("http", "method", c.Method(), "path", c.Path(), "status", c.Response().StatusCode(), "dur", time.Since(start))
-		}
-		return err
-	})
 
 	// ---- public
 	app.Get("/api/v1/health", s.health)
@@ -64,7 +67,7 @@ func (s *Server) App() *fiber.App {
 	})
 	app.Get("/api/docs", swaggerUI)
 
-	v1 := app.Group("/api/v1", s.Auth.Middleware())
+	v1 := app.Group("/api/v1", s.Auth.Middleware(), s.idempotency())
 	admin := auth.Require(domain.RoleAdmin)
 	ops := auth.Require(domain.RoleOperator)
 	readers := auth.Require(domain.RoleOperator, domain.RoleApprover, domain.RoleAPIClient)
@@ -118,6 +121,11 @@ func (s *Server) App() *fiber.App {
 	v1.Put("/connections/:id", admin, s.saveConnection)
 	v1.Delete("/connections/:id", admin, s.deleteConnection)
 	v1.Post("/connections/:id/test", admin, s.testConnection)
+	v1.Get("/channels", readers, s.listChannels)
+	v1.Get("/channels/:key", readers, s.getChannel)
+	v1.Post("/channels", admin, s.saveChannel)
+	v1.Put("/channels/:key", admin, s.saveChannel)
+	v1.Delete("/channels/:key", admin, s.deleteChannel)
 	v1.Get("/variables", admin, s.listVariables)
 	v1.Post("/variables", admin, s.saveVariable)
 	v1.Put("/variables/:id", admin, s.saveVariable)
@@ -147,11 +155,69 @@ func errorHandler(c *fiber.Ctx, err error) error {
 		code = fiber.StatusBadRequest
 	case errors.Is(err, engine.ErrForbid):
 		code = fiber.StatusForbidden
+	case errors.Is(err, engine.ErrUnprocessable):
+		code = fiber.StatusUnprocessableEntity
 	}
-	if code >= 500 {
-		slog.Error("request failed", "path", c.Path(), "err", err)
-	}
+	// picked up by the request logger
+	c.Locals(localErr, err.Error())
 	return c.Status(code).JSON(fiber.Map{"error": err.Error(), "status": code})
+}
+
+const localErr = "pms.error"
+
+// requestLogger stores a request scoped logger (request_id, method, path) in
+// the request context and writes one line per request when it finishes:
+// status, latency, caller, channel, idempotency key and the error, if any.
+func (s *Server) requestLogger() fiber.Handler {
+	mode := s.Cfg.Log.HTTPRequests
+	return func(c *fiber.Ctx) error {
+		start := time.Now()
+		rid, _ := c.Locals(requestid.ConfigDefault.ContextKey).(string)
+		log := s.Log.With(zap.String("request_id", rid))
+		c.Context().SetUserValue(logging.CtxKey, log)
+		err := c.Next()
+		if err != nil {
+			// let the error handler render the response now so we log the real status
+			if herr := c.App().ErrorHandler(c, err); herr != nil {
+				_ = c.SendStatus(fiber.StatusInternalServerError)
+			}
+			err = nil
+		}
+		path := c.Path()
+		if strings.HasPrefix(path, "/api/v1/health") || c.Method() == fiber.MethodOptions {
+			return nil
+		}
+		status := c.Response().StatusCode()
+		fields := []zap.Field{zap.String("method", c.Method()), zap.String("path", path), zap.String("route", c.Route().Path),
+			zap.Int("status", status), zap.Duration("took_ms", time.Since(start)), zap.String("ip", c.IP())}
+		if p := auth.Principal(c); p != nil {
+			fields = append(fields, zap.String("actor", p.Display()))
+		}
+		for h, f := range map[string]string{"X-Channel": "channel", "Idempotency-Key": "idempotency_key"} {
+			if v := c.Get(h); v != "" {
+				fields = append(fields, zap.String(f, v))
+			}
+		}
+		if string(c.Response().Header.Peek("Idempotent-Replayed")) == "true" {
+			fields = append(fields, zap.Bool("idempotent_replay", true))
+		}
+		if e, ok := c.Locals(localErr).(string); ok {
+			fields = append(fields, zap.String("error", e))
+		}
+		write := c.Method() != fiber.MethodGet && c.Method() != fiber.MethodHead
+		level := zapcore.DebugLevel
+		switch {
+		case status >= 500:
+			level = zapcore.ErrorLevel
+		case mode == "none":
+		case mode == "all", status >= 400 && mode != "none", write && mode == "writes":
+			level = zapcore.InfoLevel
+		}
+		if ce := log.Check(level, "http request"); ce != nil {
+			ce.Write(fields...)
+		}
+		return err
+	}
 }
 
 func bad(msg string) error { return fiber.NewError(fiber.StatusBadRequest, msg) }

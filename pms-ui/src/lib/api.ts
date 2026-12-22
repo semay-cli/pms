@@ -2,7 +2,7 @@
 // Keycloak is disabled no Authorization header is sent and the backend
 // injects its dev principal.
 import type {
-  ApprovalTask, Connection, Issue, Order, OrderEvent, Principal, StageExecution, StageTypeInfo,
+  ApprovalTask, Channel, Connection, Issue, Order, OrderEvent, Principal, StageExecution, StageRef, StageTypeInfo,
   TestResult, Variable, Workflow, WorkflowVersion,
 } from './types'
 
@@ -58,7 +58,7 @@ export const api = {
   config: () => fetch(`${BASE}/api/v1/config`).then((r) => r.json() as Promise<PublicConfig>),
   me: () => get<{ principal: Principal; auth_enabled: boolean }>('/me'),
   stageTypes: () => get<{ types: StageTypeInfo[]; operators: string[]; filters: string[]; functions: string[]; automatic_actions: string[] }>('/stage-types'),
-  stats: () => get<{ by_status: Record<string, number>; pending_approvals: number; workflows: number; last_24h: number }>('/stats'),
+  stats: () => get<{ by_status: Record<string, number>; by_channel: Record<string, number>; pending_approvals: number; workflows: number; last_24h: number }>('/stats'),
 
   workflows: () => get<Workflow[]>('/workflows'),
   workflow: (id: string) => get<Workflow>(`/workflows/${id}`),
@@ -77,14 +77,15 @@ export const api = {
   exportVersion: (id: string) => get<unknown>(`/versions/${id}/export`),
   testStage: (b: unknown) => post<TestResult>('/stages/test', b),
 
-  initiate: (b: { workflow_key: string; version?: number; payload: unknown; external_ref?: string; allow_draft?: boolean; metadata?: unknown }, idempotencyKey?: string) =>
-    post<{ order_id: string; reference: string; status: string }>('/orders/initiate', b, idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined),
-  orders: (q: { status?: string; workflow?: string; q?: string; limit?: number; offset?: number }) => {
+  /** The UI identifies itself as channel "web" unless another channel is chosen. */
+  initiate: (b: { workflow_key: string; version?: number; payload: unknown; external_ref?: string; allow_draft?: boolean; metadata?: unknown; channel?: string }, idempotencyKey?: string) =>
+    post<{ order_id: string; reference: string; status: string; channel: string }>('/orders/initiate', { channel: 'web', ...b }, idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined),
+  orders: (q: { status?: string; workflow?: string; channel?: string; q?: string; limit?: number; offset?: number }) => {
     const p = new URLSearchParams()
     Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
     return get<{ items: Order[]; total: number }>(`/orders?${p}`)
   },
-  order: (id: string) => get<{ order: Order; current_stage?: { key: string; name: string; type: string }; history: any[]; approvals: ApprovalTask[] }>(`/orders/${id}`),
+  order: (id: string) => get<{ order: Order; current_stage?: StageRef; failed_stage?: StageRef; history: any[]; approvals: ApprovalTask[] }>(`/orders/${id}`),
   executions: (id: string) => get<StageExecution[]>(`/orders/${id}/executions`),
   events: (id: string) => get<OrderEvent[]>(`/orders/${id}/events`),
   retry: (id: string, b: { stage_key?: string; payload_overrides?: unknown; force?: boolean }) => post<unknown>(`/orders/${id}/retry`, b),
@@ -100,6 +101,9 @@ export const api = {
   saveConnection: (c: Partial<Connection>) => (c.id ? put<Connection>(`/connections/${c.id}`, c) : post<Connection>('/connections', c)),
   deleteConnection: (id: string) => del<void>(`/connections/${id}`),
   testConnection: (id: string) => post<{ ok: boolean; error?: string }>(`/connections/${id}/test`),
+  channels: () => get<{ items: Channel[]; default_channel: string; channel_required: boolean }>('/channels'),
+  saveChannel: (c: Partial<Channel>, isNew: boolean) => (isNew ? post<Channel>('/channels', c) : put<Channel>(`/channels/${c.key}`, c)),
+  deleteChannel: (key: string) => del<void>(`/channels/${key}`),
   variables: () => get<Variable[]>('/variables'),
   saveVariable: (v: Partial<Variable>) => (v.id ? put<Variable>(`/variables/${v.id}`, v) : post<Variable>('/variables', v)),
   deleteVariable: (id: string) => del<void>(`/variables/${id}`),

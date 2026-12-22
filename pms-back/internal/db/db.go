@@ -7,13 +7,13 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
-	"log/slog"
 	"regexp"
 	"sort"
 	"strings"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"go.uber.org/zap"
 )
 
 //go:embed migrations/*.sql
@@ -91,7 +91,7 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 		if err := tx.Commit(ctx); err != nil {
 			return err
 		}
-		slog.Info("applied migration", "version", name)
+		zap.L().Info("applied migration", zap.String("version", name))
 	}
 	return nil
 }

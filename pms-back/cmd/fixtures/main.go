@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"os"
@@ -52,6 +53,12 @@ type Step struct {
 	Do   string          `json:"do"`   // approve | reject | cancel | retry | skip | resume
 	As   string          `json:"as"`   // persona username
 	Body json.RawMessage `json:"body,omitempty"`
+	// ExpectError: the action must be refused with this HTTP status (e.g.
+	// 409 when skipping a stage configured as not skippable).
+	ExpectError int `json:"expect_error,omitempty"`
+	// Repeat sends the action twice with the same Idempotency-Key and checks
+	// that the second answer is a replay (header Idempotent-Replayed).
+	Repeat bool `json:"repeat,omitempty"`
 }
 
 // oneOrMany accepts "X" or ["X","Y"].
@@ -75,6 +82,18 @@ type Expect struct {
 	Status         string    `json:"status"`
 	BusinessStatus oneOrMany `json:"business_status,omitempty"`
 	Path           []string  `json:"path,omitempty"`
+	// Rejected: initiate itself must fail with this HTTP status (e.g. 422 for
+	// a disabled channel); ErrorContains must appear in the error body.
+	Rejected      int    `json:"rejected,omitempty"`
+	ErrorContains string `json:"error_contains,omitempty"`
+}
+
+// Replay re-sends initiate with the same idempotency key right after the
+// first call. Without a payload it must return the same order (HTTP 200,
+// idempotent_replay); with a different payload it must fail with Status.
+type Replay struct {
+	Payload json.RawMessage `json:"payload,omitempty"`
+	Status  int             `json:"status,omitempty"`
 }
 
 type Scenario struct {
@@ -83,7 +102,9 @@ type Scenario struct {
 	Title    string          `json:"title"`
 	Tags     []string        `json:"tags"`
 	Actor    string          `json:"actor"`
+	Channel  string          `json:"channel,omitempty"` // order channel (empty = server default)
 	Payload  json.RawMessage `json:"payload"`
+	Replay   *Replay         `json:"replay,omitempty"`
 	Steps    []Step          `json:"steps,omitempty"`
 	Expect   Expect          `json:"expect"`
 	Timeout  int             `json:"timeout_s,omitempty"`
@@ -203,10 +224,9 @@ func main() {
 				fmt.Fprintf(os.Stderr, "warning: could not restock mock warehouse: %v\n", err)
 			}
 		}
-		if cmd == "seed" {
-			if err := a.seedWorkflows(ctx); err != nil {
-				fatal(err)
-			}
+		// install missing demo workflows/channels (idempotent; edits are kept)
+		if err := a.seedWorkflows(ctx); err != nil {
+			fatal(err)
 		}
 		list := a.selectScenarios(*tag, fs.Args(), cmd == "seed")
 		if len(list) == 0 {
@@ -305,27 +325,36 @@ type apiError struct {
 func (e *apiError) Error() string { return fmt.Sprintf("HTTP %d: %s", e.Status, e.Body) }
 
 func (a *app) call(ctx context.Context, as, method, path string, body any, out any) error {
+	_, err := a.callH(ctx, as, method, path, body, out, nil)
+	return err
+}
+
+// callH is call with extra request headers; it returns the response headers.
+func (a *app) callH(ctx context.Context, as, method, path string, body any, out any, headers map[string]string) (http.Header, error) {
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		rd = bytes.NewReader(b)
 	}
 	req, err := http.NewRequestWithContext(ctx, method, a.api+path, rd)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
 	if as != "" {
 		if err := a.auth.apply(ctx, req, a.personas[as]); err != nil {
-			return fmt.Errorf("auth as %s: %w", as, err)
+			return nil, fmt.Errorf("auth as %s: %w", as, err)
 		}
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer res.Body.Close()
 	b, _ := io.ReadAll(res.Body)
@@ -333,12 +362,12 @@ func (a *app) call(ctx context.Context, as, method, path string, body any, out a
 		fmt.Fprintf(os.Stderr, "  %-12s %s %s → %d\n", as, method, path, res.StatusCode)
 	}
 	if res.StatusCode >= 300 {
-		return &apiError{Status: res.StatusCode, Body: strings.TrimSpace(string(b))}
+		return res.Header, &apiError{Status: res.StatusCode, Body: strings.TrimSpace(string(b))}
 	}
 	if out != nil {
-		return json.Unmarshal(b, out)
+		return res.Header, json.Unmarshal(b, out)
 	}
-	return nil
+	return res.Header, nil
 }
 
 func (a *app) connect(ctx context.Context) error {
@@ -579,11 +608,52 @@ func (a *app) runOne(ctx context.Context, s Scenario, key, runID string) (r resu
 	}
 	body := map[string]any{"workflow_key": s.Workflow, "payload": s.Payload, "idempotency_key": key, "external_ref": key,
 		"metadata": map[string]any{"fixture": s.Name, "fixture_run": runID, "scenario": s.Title}}
-	if err := a.call(ctx, s.Actor, "POST", "/api/v1/orders/initiate", body, &init); err != nil {
+	if s.Channel != "" {
+		body["channel"] = s.Channel
+	}
+	err := a.call(ctx, s.Actor, "POST", "/api/v1/orders/initiate", body, &init)
+	if want := s.Expect.Rejected; want != 0 {
+		var ae *apiError
+		switch {
+		case err == nil:
+			r.err = fmt.Errorf("initiate was accepted (order %s), want HTTP %d", init.Reference, want)
+		case !errors.As(err, &ae) || ae.Status != want:
+			r.err = fmt.Errorf("initiate failed with %v, want HTTP %d", err, want)
+		case s.Expect.ErrorContains != "" && !strings.Contains(ae.Body, s.Expect.ErrorContains):
+			r.err = fmt.Errorf("error %q does not mention %q", ae.Body, s.Expect.ErrorContains)
+		default:
+			r.o = order{Reference: "—", Status: fmt.Sprintf("rejected %d", ae.Status)}
+		}
+		return r
+	}
+	if err != nil {
 		r.err = fmt.Errorf("initiate as %s: %w", s.Actor, err)
 		return r
 	}
 	r.o, r.replayed = order{ID: init.ID, Reference: init.Reference, Status: init.Status}, init.Replayed
+	if rp := s.Replay; rp != nil && !r.replayed {
+		again := maps.Clone(body)
+		if len(rp.Payload) > 0 {
+			again["payload"] = rp.Payload
+		}
+		var second struct {
+			ID       string `json:"order_id"`
+			Replayed bool   `json:"idempotent_replay"`
+		}
+		err := a.call(ctx, s.Actor, "POST", "/api/v1/orders/initiate", again, &second)
+		var ae *apiError
+		switch {
+		case rp.Status != 0 && (!errors.As(err, &ae) || ae.Status != rp.Status):
+			r.err = fmt.Errorf("re-initiate with the same key: got %v, want HTTP %d", err, rp.Status)
+			return r
+		case rp.Status == 0 && err != nil:
+			r.err = fmt.Errorf("re-initiate with the same key: %w", err)
+			return r
+		case rp.Status == 0 && (second.ID != init.ID || !second.Replayed):
+			r.err = fmt.Errorf("re-initiate with the same key created order %s (replay=%v), want the original %s", second.ID, second.Replayed, init.ID)
+			return r
+		}
+	}
 
 	for i, st := range s.Steps {
 		o, err := a.waitFor(ctx, r.o.ID, st.When)
@@ -596,7 +666,17 @@ func (a *app) runOne(ctx context.Context, s Scenario, key, runID string) (r resu
 			r.path = a.path(ctx, r.o.ID)
 			return r
 		}
-		if err := a.do(ctx, r.o, st); err != nil {
+		err = a.do(ctx, r.o, st)
+		if st.ExpectError != 0 {
+			var ae *apiError
+			if err == nil || !errors.As(err, &ae) || ae.Status != st.ExpectError {
+				r.err = fmt.Errorf("step %d: %s as %s: got %v, want HTTP %d", i+1, st.Do, st.As, err, st.ExpectError)
+				r.path = a.path(ctx, r.o.ID)
+				return r
+			}
+			continue
+		}
+		if err != nil {
 			r.err = fmt.Errorf("step %d: %s as %s: %w", i+1, st.Do, st.As, err)
 			return r
 		}
@@ -696,9 +776,30 @@ func (a *app) do(ctx context.Context, o order, st Step) error {
 			return errors.New("no pending approval task")
 		}
 		body["decision"] = st.Do
-		return a.call(ctx, st.As, "POST", "/api/v1/approvals/"+tasks[0].ID+"/decision", body, nil)
+		return a.send(ctx, st, "/api/v1/approvals/"+tasks[0].ID+"/decision", body)
 	case "cancel", "retry", "skip", "resume":
-		return a.call(ctx, st.As, "POST", "/api/v1/orders/"+o.ID+"/"+st.Do, body, nil)
+		return a.send(ctx, st, "/api/v1/orders/"+o.ID+"/"+st.Do, body)
 	}
 	return fmt.Errorf("unknown action %q", st.Do)
+}
+
+// send POSTs an operation. With st.Repeat it is sent twice with the same
+// Idempotency-Key: the second answer must be a replay of the first.
+func (a *app) send(ctx context.Context, st Step, path string, body map[string]any) error {
+	if !st.Repeat {
+		return a.call(ctx, st.As, "POST", path, body, nil)
+	}
+	h := map[string]string{"Idempotency-Key": fmt.Sprintf("fx-%s-%d", st.Do, time.Now().UnixNano())}
+	var first, second json.RawMessage
+	if _, err := a.callH(ctx, st.As, "POST", path, body, &first, h); err != nil {
+		return err
+	}
+	hdr, err := a.callH(ctx, st.As, "POST", path, body, &second, h)
+	if err != nil {
+		return fmt.Errorf("repeat with the same Idempotency-Key: %w", err)
+	}
+	if hdr.Get("Idempotent-Replayed") != "true" || !bytes.Equal(first, second) {
+		return fmt.Errorf("repeat with the same Idempotency-Key was executed again (replayed=%q)", hdr.Get("Idempotent-Replayed"))
+	}
+	return nil
 }

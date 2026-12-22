@@ -73,10 +73,12 @@ flowchart TD
   db["db<br/>pool · migrations"]
   seed["seed<br/>demo data"]
   config["config"]
+  logging["logging<br/>zap sinks · ctx loggers"]
   domain["domain<br/>types & constants"]
   apispec["api/ (embed)<br/>openapi.yaml"]
 
-  main --> config & db & store & broker & executor & engine & auth & api & seed
+  main --> config & logging & db & store & broker & executor & engine & auth & api & seed
+  api & engine --> logging
   api --> engine & store & auth & broker & executor & apispec
   engine --> store & broker & executor & mapping
   executor --> mapping & rules & xmljson & domain
@@ -97,6 +99,7 @@ flowchart TD
 | `store` | SQL & row mapping | Deciding what the next state is |
 | `mapping` / `rules` / `xmljson` | Pure, side-effect-free data transformation | I/O |
 | `broker` | Transport, delays, DLQ, reconnect | Interpreting message content |
+| `logging` | Building the zap logger (stdout/stderr/rotating file), carrying request/message scoped loggers in `ctx` | Deciding what to log |
 
 ## 3. Startup wiring
 
@@ -162,19 +165,21 @@ sequenceDiagram
   participant ST as store
   participant PG as Postgres
   participant MQ as broker
-  C->>API: POST /orders/initiate {workflow_key, payload} + Idempotency-Key
-  API->>API: auth + role (operator | api_client)
+  C->>API: POST /orders/initiate {workflow_key, payload, channel?} + Idempotency-Key / X-Channel
+  API->>API: request logger (X-Request-ID) · auth + role (operator | api_client)
   API->>ENG: Initiate(req, actor)
-  ENG->>ST: ResolveVersion(key, version)
-  ENG->>ST: FindByIdempotencyKey
+  ENG->>ENG: channel = body / X-Channel / DEFAULT_CHANNEL
+  ENG->>ST: GetOrderByIdempotencyKey(channel, key)
   alt key already used
-    ENG-->>API: existing order (replay=true) → 200
+    ENG-->>API: same request → existing order (replay=true) → 200 · different request → 422
   else new
+    ENG->>ST: GetChannel: exists · enabled · allows workflow (else 422)
+    ENG->>ST: ResolveVersion(key, version)
     ENG->>ENG: check required_fields, build context {order, steps:{}, meta}
     ENG->>PG: BEGIN; INSERT orders (PENDING, run_seq=1); INSERT order_events; COMMIT
     ENG->>MQ: publish stage.execute(start_stage, run_seq=1, attempt=1)
     ENG->>MQ: event order.initiated (pms.events)
-    ENG-->>API: order → 202 {order_id, reference, tracking_url}
+    ENG-->>API: order → 202 {order_id, reference, channel, tracking_url}
   end
 ```
 

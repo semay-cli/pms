@@ -158,10 +158,10 @@ startup (30 × 2 s). `watch(conn)` waits for `NotifyClose` and reconnects every 
 
 Published by the engine's `flush` after commit, with routing keys such as:
 `order.initiated`, `order.completed`, `order.failed`, `order.cancelled`, `order.retried`, `stage.completed`,
-`stage.failed`, `approval.requested`. The payload is `orderEvent(o, extra)`:
+`stage.failed`, `stage.skipped`, `approval.requested`. The payload is `orderEvent(o, extra)`:
 
 ```json
-{"order_id":"…","reference":"ORD-…","external_ref":"SO-1001","workflow_key":"order_fulfillment","version":1,
+{"order_id":"…","reference":"ORD-…","external_ref":"SO-1001","channel":"mobile","workflow_key":"order_fulfillment","version":1,
  "status":"COMPLETED","business_status":"FULFILLED","current_stage":"mark_fulfilled","error":"","timestamp":"…",
  "stage":"…","outcome":"…"}
 ```
@@ -202,7 +202,8 @@ flowchart LR
 * Messages, delays and the DLQ are **lost on restart**. A restart during a delay or an approval timeout leaves the order waiting, and **Resume** recovers it.
 * It only works with `APP_MODE=all`, because the API and workers must share one process (main.go warns otherwise).
 * `Publish` copies the message (`cp := *msg`), so a later mutation by the caller cannot change what is queued.
-* There's no panic recovery here (unlike `Rabbit.dispatch`). A panicking handler would crash the process, so don't rely on memory mode for chaos testing.
+* A panicking handler is recovered and dead-lettered as `ErrPoison`, the same as `Rabbit.dispatch`.
+* Both brokers take a zap logger (`NewMemory(log)`, `NewRabbit(ctx, url, prefix, log)`). Redeliveries and dead letters are logged with `msg_id`, `order_id` and `redeliveries`.
 
 Use it for unit and integration tests, quick demos, or the throwaway checks the docs were verified with
 (`BROKER=memory go run ./cmd/server`).

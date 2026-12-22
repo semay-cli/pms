@@ -25,6 +25,9 @@ func Demos() []Demo {
 		{"resilience_demo", "Resilience & Error Routing (demo)",
 			"Flaky REST call with retries/backoff, a failure transition to a fallback, and a DB lookup routed on the 'empty' outcome.",
 			[]string{"demo", "retries", "errors"}, ResilienceDefinition},
+		{"guarded_payment", "Guarded Payment (demo)",
+			"Payment capture that must never run twice: the stage is not retryable and not skippable. A receipt stage stays skippable. Set simulate_status=503 to see it fail and stay locked.",
+			[]string{"demo", "operator-controls"}, GuardedPaymentDefinition},
 	}
 }
 
@@ -308,6 +311,47 @@ func ResilienceDefinition() *domain.WorkflowVersion {
 			tr("flaky_call", "healthy", "success", ""),
 			tr("flaky_call", "fallback", "failure", "after retries"),
 			tr("fallback", "degraded", "*", ""),
+		},
+	}
+}
+
+// ------------------------------------------------------------ guarded payment
+
+// GuardedPaymentDefinition shows the per-stage operator flags: capture_payment
+// is retryable=false (no automatic retries even for a 503, and no manual
+// retry/resume) and skippable=false; send_receipt may be skipped.
+func GuardedPaymentDefinition() *domain.WorkflowVersion {
+	stages := []domain.Stage{
+		{
+			Key: "capture_payment", Name: "Capture Payment (no retry, no skip)", Type: domain.StageREST, Position: pos(0, 160),
+			Description: "Not idempotent at the provider: a second capture would charge twice. simulate_status picks the mock's answer.",
+			Retryable:   domain.BoolPtr(false), Skippable: domain.BoolPtr(false), TimeoutMS: 5000,
+			Config: j(kv{"method": "POST", "auth": apiKeyAuth, "body_mode": "json",
+				"url":  "{{vars.MOCK_REST_URL}}/api/status/{{order.simulate_status | default:200}}",
+				"body": `{"amount": {{order.amount}}, "currency": "{{order.currency | default:EUR}}", "order": "{{meta.reference}}", "channel": "{{meta.channel}}"}`}),
+			Outputs: []domain.Mapping{out("provider_status", "$.status")},
+		},
+		{
+			Key: "send_receipt", Name: "Send Receipt (skippable)", Type: domain.StageREST, Position: pos(320, 160),
+			Description: "Retried twice on transient errors; operators may skip it",
+			RetryPolicy: domain.RetryPolicy{MaxRetries: 2, BackoffMS: 300},
+			Config: j(kv{"method": "POST", "url": "{{vars.MOCK_REST_URL}}/api/notifications", "auth": apiKeyAuth, "body_mode": "json",
+				"body": `{"channel":"email","to":"{{order.email | default:buyer@example.com}}","template":"payment_receipt","data":{"reference":"{{meta.reference}}","amount":{{order.amount}},"via":"{{meta.channel}}"}}`}),
+			Outputs: []domain.Mapping{out("notification_id", "$.notification_id")},
+		},
+		{
+			Key: "paid", Name: "Paid", Type: domain.StageAutomatic, Position: pos(640, 160),
+			Config: j(kv{"action": "set_status", "business_status": "PAID", "metadata": []kv{pair("paid_via", "meta.channel")}}),
+		},
+	}
+	return &domain.WorkflowVersion{
+		StartStageKey: "capture_payment",
+		Changelog:     "Seeded demo workflow",
+		Settings:      domain.VersionSettings{SamplePayload: j(kv{"amount": 120, "currency": "EUR", "simulate_status": 200})},
+		Stages:        fill(stages),
+		Transitions: []domain.Transition{
+			tr("capture_payment", "send_receipt", "success", ""),
+			tr("send_receipt", "paid", "success", ""),
 		},
 	}
 }

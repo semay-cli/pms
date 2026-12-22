@@ -23,6 +23,7 @@ templates, response extractors, routing rules and approval rules are all data.
 | Document | For |
 |---|---|
 | [docs/FIXTURES.md](docs/FIXTURES.md) | **Start here**: the demo workflows, fake users, fake customers, the end-to-end scenarios (seed + regression run), and SQL to follow them in the database |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Troubleshooting and operating: zap logging (stdout/file, fields, jq recipes), idempotency (`Idempotency-Key`), order channels, and the per-stage skippable/retryable controls |
 | [docs/WORKFLOW_DATA_GUIDE.md](docs/WORKFLOW_DATA_GUIDE.md) | Building workflows on the mock services, chaining one service's response into the next, and the exact request/response/context at order start, at every stage and between stages (with an importable tutorial workflow) |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Walkthrough: build a workflow in the UI, test stages, run & monitor orders, approvals |
 | [TECHNICAL.md](TECHNICAL.md) | Architecture, data model, engine semantics, stage configuration reference, templating, reliability, security, configuration |

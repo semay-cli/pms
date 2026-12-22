@@ -12,20 +12,23 @@ package engine
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
+	"go.uber.org/zap"
 
 	"pms/internal/broker"
 	"pms/internal/domain"
 	"pms/internal/executor"
+	"pms/internal/logging"
 	"pms/internal/mapping"
 	"pms/internal/store"
 )
@@ -35,6 +38,9 @@ var (
 	ErrState    = errors.New("invalid state")
 	ErrNotFound = store.ErrNotFound
 	ErrForbid   = errors.New("forbidden")
+	// ErrUnprocessable: well-formed but not acceptable (unknown/disabled
+	// channel, idempotency key reused with a different request). HTTP 422.
+	ErrUnprocessable = errors.New("unprocessable")
 )
 
 const defaultMaxSteps = 500
@@ -43,12 +49,36 @@ type Engine struct {
 	Store  *store.Store
 	Broker broker.Broker
 	Runner *executor.Runner
+	// Log is the base logger; request/message scoped loggers travel in ctx.
+	Log *zap.Logger
+	// DefaultChannel is used when an initiate request names no channel;
+	// ChannelRequired rejects such requests instead.
+	DefaultChannel  string
+	ChannelRequired bool
 
 	versions sync.Map // published version id -> *domain.WorkflowVersion
 }
 
 func New(s *store.Store, b broker.Broker, r *executor.Runner) *Engine {
-	return &Engine{Store: s, Broker: b, Runner: r}
+	return &Engine{Store: s, Broker: b, Runner: r, Log: zap.NewNop(), DefaultChannel: "api"}
+}
+
+// logger returns the request/message scoped logger, or the engine logger.
+func (e *Engine) logger(ctx context.Context) *zap.Logger { return logging.From(ctx, e.Log) }
+
+func msgFields(m *domain.EngineMessage) []zap.Field {
+	f := []zap.Field{zap.String("msg_id", m.ID), zap.String("msg_type", m.Type), zap.String("order_id", m.OrderID),
+		zap.String("stage", m.StageKey), zap.Int("run_seq", m.RunSeq), zap.Int("attempt", m.Attempt)}
+	if m.Compensation {
+		f = append(f, zap.Bool("compensation", true))
+	}
+	if m.Redeliveries > 0 {
+		f = append(f, zap.Int("redeliveries", m.Redeliveries))
+	}
+	if m.TaskID != "" {
+		f = append(f, zap.String("task_id", m.TaskID))
+	}
+	return f
 }
 
 // outbox collects broker messages/events to publish after a commit.
@@ -71,6 +101,7 @@ func (o *outbox) send(m *domain.EngineMessage, d time.Duration) {
 func (o *outbox) event(key string, payload any) { o.events = append(o.events, outEvent{key, payload}) }
 
 func (e *Engine) flush(ctx context.Context, ob *outbox) {
+	log := e.logger(ctx)
 	for _, m := range ob.msgs {
 		var err error
 		for i := 0; i < 3; i++ {
@@ -80,14 +111,37 @@ func (e *Engine) flush(ctx context.Context, ob *outbox) {
 			time.Sleep(time.Duration(i+1) * 300 * time.Millisecond)
 		}
 		if err != nil {
-			slog.Error("publish failed; order may be stalled (use Resume/Retry)", "order", m.msg.OrderID, "stage", m.msg.StageKey, "err", err)
+			log.Error("publish failed; order may be stalled (use Resume/Retry)", append(msgFields(m.msg), zap.Error(err))...)
 			_ = e.Store.AddEvent(ctx, nil, m.msg.OrderID, "broker.publish_failed", m.msg.StageKey, err.Error(), "system", nil)
 		}
 	}
+	for _, m := range ob.msgs {
+		log.Debug("message queued", append(msgFields(m.msg), zap.Duration("delay_ms", m.delay))...)
+	}
 	for _, ev := range ob.events {
+		logLifecycle(log, ev)
 		if err := e.Broker.PublishEvent(ctx, ev.key, ev.payload); err != nil {
-			slog.Debug("event publish failed", "key", ev.key, "err", err)
+			log.Debug("event publish failed", zap.String("event", ev.key), zap.Error(err))
 		}
+	}
+}
+
+// logLifecycle writes one line per committed lifecycle event (order.*,
+// stage.*, approval.*). Logged from flush, i.e. only after the commit.
+func logLifecycle(log *zap.Logger, ev outEvent) {
+	p, _ := ev.payload.(map[string]any)
+	fields := []zap.Field{zap.String("event", ev.key)}
+	for _, k := range []string{"order_id", "reference", "channel", "workflow_key", "version", "status", "business_status",
+		"stage", "outcome", "stage_error", "error", "task_id", "reason", "by"} {
+		if v, ok := p[k]; ok && v != nil && v != "" {
+			fields = append(fields, zap.Any(k, v))
+		}
+	}
+	switch ev.key {
+	case "order.failed", "stage.failed":
+		log.Warn(ev.key, fields...)
+	default:
+		log.Info(ev.key, fields...)
 	}
 }
 
@@ -98,7 +152,7 @@ func newMsg(typ, orderID, stageKey string, runSeq, attempt int) *domain.EngineMe
 
 func orderEvent(o *domain.Order, extra map[string]any) map[string]any {
 	ev := map[string]any{
-		"order_id": o.ID, "reference": o.Reference, "external_ref": o.ExternalRef, "workflow_key": o.WorkflowKey,
+		"order_id": o.ID, "reference": o.Reference, "external_ref": o.ExternalRef, "channel": o.Channel, "workflow_key": o.WorkflowKey,
 		"version": o.Version, "status": o.Status, "business_status": o.BusinessStatus, "current_stage": o.CurrentStageKey,
 		"error": o.Error, "timestamp": time.Now().UTC(),
 	}
@@ -135,6 +189,10 @@ type InitiateRequest struct {
 	ExternalRef    string          `json:"external_ref,omitempty"`
 	IdempotencyKey string          `json:"idempotency_key,omitempty"`
 	Metadata       map[string]any  `json:"metadata,omitempty"`
+	// Channel the order comes from (web, mobile, partner...). The API fills
+	// it from the X-Channel header when the body has none; empty uses
+	// DEFAULT_CHANNEL unless CHANNEL_REQUIRED=true.
+	Channel string `json:"channel,omitempty"`
 	// AllowDraft lets admins run a draft version (test runs from the builder).
 	AllowDraft bool `json:"allow_draft,omitempty"`
 }
@@ -145,10 +203,30 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 	if strings.TrimSpace(req.WorkflowKey) == "" {
 		return nil, false, fmt.Errorf("%w: workflow_key is required", ErrInvalid)
 	}
-	if req.IdempotencyKey != "" {
-		if o, err := e.Store.GetOrderByIdempotencyKey(ctx, req.IdempotencyKey); err == nil {
-			return o, true, nil
+	chKey := strings.ToLower(strings.TrimSpace(req.Channel))
+	if chKey == "" {
+		if e.ChannelRequired {
+			return nil, false, fmt.Errorf("%w: channel is required (body field \"channel\" or X-Channel header)", ErrInvalid)
 		}
+		chKey = firstNonEmpty(e.DefaultChannel, "api")
+	}
+	fingerprint := initiateFingerprint(req)
+	if req.IdempotencyKey != "" {
+		if o, err := e.Store.GetOrderByIdempotencyKey(ctx, chKey, req.IdempotencyKey); err == nil {
+			return e.idempotentReplay(o, req.IdempotencyKey, fingerprint)
+		}
+	}
+	ch, err := e.Store.GetChannel(ctx, chKey)
+	switch {
+	case errors.Is(err, store.ErrNotFound):
+		return nil, false, fmt.Errorf("%w: unknown channel %q (configure it under Settings → Channels)", ErrUnprocessable, chKey)
+	case err != nil:
+		return nil, false, err
+	case !ch.Enabled:
+		return nil, false, fmt.Errorf("%w: channel %q is disabled", ErrUnprocessable, chKey)
+	case !ch.Allows(req.WorkflowKey):
+		return nil, false, fmt.Errorf("%w: channel %q may not initiate workflow %q (allowed: %s)", ErrUnprocessable, chKey,
+			req.WorkflowKey, strings.Join(ch.AllowedWorkflows, ", "))
 	}
 	v, err := e.Store.ResolveVersion(ctx, req.WorkflowKey, req.Version, req.AllowDraft)
 	if err != nil {
@@ -184,6 +262,7 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 		Payload:         payload,
 		Metadata:        req.Metadata,
 		CreatedBy:       actor,
+		Channel:         ch.Key,
 	}
 	if o.Metadata == nil {
 		o.Metadata = map[string]any{}
@@ -193,6 +272,7 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 	}
 	if req.IdempotencyKey != "" {
 		o.IdempotencyKey = &req.IdempotencyKey
+		o.IdempotencyFingerprint = &fingerprint
 	}
 	ob := &outbox{}
 	err = e.Store.Tx(ctx, func(tx pgx.Tx) error {
@@ -213,8 +293,8 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 	})
 	if err != nil {
 		if errors.Is(err, store.ErrConflict) && req.IdempotencyKey != "" {
-			if existing, gerr := e.Store.GetOrderByIdempotencyKey(ctx, req.IdempotencyKey); gerr == nil {
-				return existing, true, nil
+			if existing, gerr := e.Store.GetOrderByIdempotencyKey(ctx, ch.Key, req.IdempotencyKey); gerr == nil {
+				return e.idempotentReplay(existing, req.IdempotencyKey, fingerprint)
 			}
 		}
 		return nil, false, err
@@ -223,10 +303,34 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 	return o, false, nil
 }
 
+// idempotentReplay returns the order created earlier for the same key, or
+// ErrUnprocessable when the key was used for a different request.
+func (e *Engine) idempotentReplay(o *domain.Order, key, fingerprint string) (*domain.Order, bool, error) {
+	if o.IdempotencyFingerprint != nil && *o.IdempotencyFingerprint != fingerprint {
+		return nil, false, fmt.Errorf("%w: idempotency_key %q was already used for a different request (order %s); use a new key",
+			ErrUnprocessable, key, o.Reference)
+	}
+	return o, true, nil
+}
+
+// initiateFingerprint hashes what makes an initiate request "the same":
+// workflow, version, payload (canonical JSON) and external_ref. Metadata is
+// excluded on purpose (it often carries per-attempt trace data).
+func initiateFingerprint(req InitiateRequest) string {
+	var payload any
+	if len(req.Payload) > 0 {
+		_ = json.Unmarshal(req.Payload, &payload)
+	}
+	canon, _ := json.Marshal(map[string]any{"workflow_key": req.WorkflowKey, "version": req.Version, "payload": payload,
+		"external_ref": req.ExternalRef})
+	sum := sha256.Sum256(canon)
+	return hex.EncodeToString(sum[:])
+}
+
 func metaOf(o *domain.Order) map[string]any {
 	m := map[string]any{
 		"order_id": o.ID, "reference": o.Reference, "workflow_key": o.WorkflowKey, "version": float64(o.Version),
-		"created_at": o.CreatedAt.UTC().Format(time.RFC3339), "created_by": o.CreatedBy,
+		"created_at": o.CreatedAt.UTC().Format(time.RFC3339), "created_by": o.CreatedBy, "channel": o.Channel,
 	}
 	if o.ExternalRef != nil {
 		m["external_ref"] = *o.ExternalRef
@@ -248,17 +352,31 @@ func newReference() string {
 // ------------------------------------------------------------- consumer
 
 // HandleMessage is the broker handler.
+// Every message gets a scoped logger (msg_id, order_id, stage, run_seq,
+// attempt) so all lines of one execution can be grepped together.
 func (e *Engine) HandleMessage(ctx context.Context, msg *domain.EngineMessage) error {
+	log := e.Log.With(msgFields(msg)...)
+	ctx = logging.WithLogger(ctx, log)
+	start := time.Now()
+	log.Debug("message received", zap.Duration("queue_latency_ms", start.Sub(msg.CreatedAt)))
+	var err error
 	switch msg.Type {
 	case domain.MsgExecuteStage:
-		return e.executeStage(ctx, msg)
+		err = e.executeStage(ctx, msg)
 	case domain.MsgResumeStage:
-		return e.resumeDelayed(ctx, msg)
+		err = e.resumeDelayed(ctx, msg)
 	case domain.MsgApprovalTimeout:
-		return e.approvalTimeout(ctx, msg)
+		err = e.approvalTimeout(ctx, msg)
 	default:
-		return fmt.Errorf("%w: unknown message type %q", broker.ErrPoison, msg.Type)
+		err = fmt.Errorf("%w: unknown message type %q", broker.ErrPoison, msg.Type)
 	}
+	if err != nil {
+		// infrastructure failure: the broker redelivers or dead-letters it
+		log.Error("message handling failed", zap.Duration("took_ms", time.Since(start)), zap.Error(err))
+	} else {
+		log.Debug("message handled", zap.Duration("took_ms", time.Since(start)))
+	}
+	return err
 }
 
 // runtimeContext returns the context used for template resolution: the
@@ -287,7 +405,7 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 		return err // transient: redeliver
 	}
 	if !e.messageCurrent(o, msg) {
-		slog.Debug("dropping stale message", "order", o.ID, "stage", msg.StageKey, "msg_seq", msg.RunSeq, "order_seq", o.RunSeq)
+		e.logger(ctx).Debug("dropping stale message", zap.Int("order_run_seq", o.RunSeq), zap.String("order_status", o.Status))
 		return nil
 	}
 	v, err := e.Version(ctx, o.VersionID)
@@ -349,13 +467,31 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 		return err
 	}
 	e.flush(ctx, ob)
+	log := e.logger(ctx).With(zap.String("reference", o.Reference), zap.String("workflow_key", o.WorkflowKey),
+		zap.String("stage_type", stage.Type), zap.String("channel", o.Channel))
 	if duplicate {
+		log.Debug("duplicate or stale delivery ignored")
 		return nil
 	}
 
 	// ---- execute (outside any transaction)
+	log.Info("stage started", zap.String("execution_id", exec.ID))
 	rctx := e.runtimeContext(ctx, o)
+	started := time.Now()
 	res, inputs := e.Runner.Run(ctx, stage, rctx, false, nil)
+	resFields := []zap.Field{zap.String("execution_id", exec.ID), zap.String("result", res.Status), zap.String("outcome", res.Outcome),
+		zap.Duration("took_ms", time.Since(started))}
+	if code, ok := res.Meta["status_code"]; ok {
+		resFields = append(resFields, zap.Any("http_status", code))
+	}
+	if len(res.Missing) > 0 {
+		resFields = append(resFields, zap.Strings("missing_variables", res.Missing))
+	}
+	if res.Status == executor.StatusFailed {
+		log.Warn("stage execution failed", append(resFields, zap.String("error", res.Error), zap.Bool("retryable", res.Retryable))...)
+	} else {
+		log.Info("stage executed", resFields...)
+	}
 
 	// ---- tx2: record the result and route
 	ob = &outbox{}
@@ -369,6 +505,7 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 			// cancelled/retried while executing: keep the log, discard routing
 			exec.Status = domain.ExecCancelled
 			exec.Error = strings.TrimSpace(exec.Error + " (order changed while executing; result discarded)")
+			log.Info("result discarded: order was retried/cancelled while the stage ran", zap.Int("order_run_seq", lo.RunSeq))
 			return e.Store.FinishExecution(ctx, tx, exec)
 		}
 		return e.applyResult(ctx, tx, lo, v, stage, exec, res, msg, ob)
@@ -538,7 +675,13 @@ func (e *Engine) applyResult(ctx context.Context, tx pgx.Tx, o *domain.Order, v 
 		}
 		setStep(o, stage.Key, stepFields(exec, res, exec.Input), false)
 		policy := stage.RetryPolicy
-		if (res.Retryable || policy.RetryAllErrors) && exec.Attempt <= policy.MaxRetries {
+		wantsRetry := (res.Retryable || policy.RetryAllErrors) && exec.Attempt <= policy.MaxRetries
+		if wantsRetry && !stage.CanRetry() {
+			wantsRetry = false
+			_ = e.Store.AddEvent(ctx, tx, o.ID, "stage.retry_disabled", stage.Key,
+				"Stage is configured as not retryable; retry policy ignored", "system", nil)
+		}
+		if wantsRetry {
 			delay := policy.Delay(exec.Attempt)
 			m := newMsg(domain.MsgExecuteStage, o.ID, stage.Key, o.RunSeq, exec.Attempt+1)
 			m.Compensation = msg.Compensation
@@ -546,6 +689,8 @@ func (e *Engine) applyResult(ctx context.Context, tx pgx.Tx, o *domain.Order, v 
 			setStep(o, stage.Key, map[string]any{"status": domain.ExecRetrying}, true)
 			_ = e.Store.AddEvent(ctx, tx, o.ID, "stage.retry_scheduled", stage.Key,
 				fmt.Sprintf("Attempt %d failed (%s); retry %d/%d in %s", exec.Attempt, res.Error, exec.Attempt, policy.MaxRetries, delay), "system", nil)
+			e.logger(ctx).Warn("stage retry scheduled", zap.String("reference", o.Reference), zap.Int("next_attempt", exec.Attempt+1),
+				zap.Int("max_retries", policy.MaxRetries), zap.Duration("delay_ms", delay), zap.String("error", res.Error))
 			return e.Store.SaveOrder(ctx, tx, o)
 		}
 		_ = e.Store.AddEvent(ctx, tx, o.ID, "stage.failed", stage.Key, res.Error, "system", nil)

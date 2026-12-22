@@ -1,25 +1,27 @@
 import { useState } from 'react'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { Database, KeyRound, Pencil, Plus, RadioTower, Trash2, Zap } from 'lucide-react'
+import { Database, KeyRound, Pencil, Plus, RadioTower, Share2, Trash2, Zap } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
-import type { Connection, Variable } from '@/lib/types'
+import type { Channel, Connection, Variable } from '@/lib/types'
 import { Badge, Button, Card, CardHeader, Dialog, Field, Input, PageHeader, Select, Switch, Tabs } from '@/components/ui'
 import { JsonBlock } from '@/components/common'
 
 export function Settings() {
-  const [tab, setTab] = useState<'connections' | 'variables' | 'system'>('connections')
+  const [tab, setTab] = useState<'connections' | 'variables' | 'channels' | 'system'>('connections')
   return (
     <div className="mx-auto max-w-5xl p-6">
       <PageHeader title="Settings" subtitle="Integration settings shared by all workflows — no restart needed" />
       <Tabs value={tab} onChange={setTab} className="mb-4" tabs={[
         { value: 'connections', label: 'Database connections' },
         { value: 'variables', label: 'Global variables & secrets' },
+        { value: 'channels', label: 'Order channels' },
         { value: 'system', label: 'System & queues' },
       ]} />
       {tab === 'connections' && <Connections />}
       {tab === 'variables' && <Variables />}
+      {tab === 'channels' && <Channels />}
       {tab === 'system' && <SystemPanel />}
     </div>
   )
@@ -121,6 +123,76 @@ function Variables() {
             </Field>
             <Field label="Description"><Input value={edit.description ?? ''} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></Field>
             <Switch checked={!!edit.is_secret} onChange={(v) => setEdit({ ...edit, is_secret: v })} label={<span className="text-xs">Secret (masked in UI)</span>} />
+          </div>
+        </Dialog>
+      )}
+    </Card>
+  )
+}
+
+function Channels() {
+  const qc = useQueryClient()
+  const { data } = useQuery({ queryKey: ['channels'], queryFn: api.channels })
+  const { data: workflows } = useQuery({ queryKey: ['workflows'], queryFn: api.workflows })
+  const [edit, setEdit] = useState<(Partial<Channel> & { isNew?: boolean }) | null>(null)
+  const refresh = () => qc.invalidateQueries({ queryKey: ['channels'] })
+  const save = async () => {
+    try {
+      const { isNew, ...c } = edit!
+      await api.saveChannel(c, !!isNew)
+      toast.success('Channel saved')
+      setEdit(null)
+      refresh()
+    } catch (e: any) {
+      toast.error(e.message)
+    }
+  }
+  const toggle = (c: Channel) => api.saveChannel({ ...c, enabled: !c.enabled }, false).then(refresh).catch((e) => toast.error(e.message))
+  return (
+    <Card>
+      <CardHeader title="Order channels"
+        subtitle={<>Where orders come from. Callers send <code>"channel"</code> in the initiate body or an <code>X-Channel</code> header;
+          without one the default <code>{data?.default_channel}</code> is used{data?.channel_required ? ' — disabled: CHANNEL_REQUIRED=true' : ''}.
+          Only enabled channels are accepted, optionally limited to some workflows. Available in templates as <code>{'{{meta.channel}}'}</code>.</>}
+        actions={<Button size="sm" variant="primary" onClick={() => setEdit({ isNew: true, enabled: true, allowed_workflows: [] })}><Plus className="h-3.5 w-3.5" />Add</Button>} />
+      <div className="divide-y divide-slate-100">
+        {data?.items.map((c) => (
+          <div key={c.key} className="flex items-center gap-3 px-5 py-3">
+            <Share2 className={`h-4 w-4 ${c.enabled ? 'text-indigo-600' : 'text-slate-300'}`} />
+            <div className="min-w-0 flex-1">
+              <div className="flex items-center gap-2 text-sm font-medium">{c.name} <code className="text-xs text-slate-500">{c.key}</code>
+                {c.key === data.default_channel && <Badge tone="blue">default</Badge>}
+                {!c.enabled && <Badge tone="red">disabled</Badge>}
+              </div>
+              <div className="text-xs text-slate-500">{c.description}</div>
+              <div className="text-[11px] text-slate-500">Workflows: {c.allowed_workflows.length ? c.allowed_workflows.map((w) => <code key={w} className="mr-1">{w}</code>) : 'any'}</div>
+            </div>
+            <Switch checked={c.enabled} onChange={() => toggle(c)} label={<span className="text-xs">{c.enabled ? 'Accepting' : 'Rejected'}</span>} />
+            <Button size="icon" variant="ghost" onClick={() => setEdit(c)}><Pencil className="h-3.5 w-3.5" /></Button>
+            <Button size="icon" variant="ghost" disabled={c.key === data.default_channel}
+              onClick={() => window.confirm(`Delete channel ${c.key}? Existing orders keep their channel; new orders from it are rejected.`) && api.deleteChannel(c.key).then(refresh).catch((e) => toast.error(e.message))}><Trash2 className="h-3.5 w-3.5" /></Button>
+          </div>
+        ))}
+      </div>
+      {edit && (
+        <Dialog open onClose={() => setEdit(null)} title={edit.isNew ? 'New channel' : `Edit channel ${edit.key}`}
+          footer={<><Button variant="outline" onClick={() => setEdit(null)}>Cancel</Button><Button variant="primary" onClick={save}>Save</Button></>}>
+          <div className="space-y-3">
+            <Field label="Key" hint="sent by callers; lower case">
+              <Input value={edit.key ?? ''} disabled={!edit.isNew} onChange={(e) => setEdit({ ...edit, key: e.target.value.toLowerCase().replace(/[^a-z0-9_-]/g, '_') })} className="font-mono" placeholder="mobile" />
+            </Field>
+            <Field label="Name"><Input value={edit.name ?? ''} onChange={(e) => setEdit({ ...edit, name: e.target.value })} placeholder="Mobile app" /></Field>
+            <Field label="Description"><Input value={edit.description ?? ''} onChange={(e) => setEdit({ ...edit, description: e.target.value })} /></Field>
+            <Field label="Allowed workflows" hint="none selected = any workflow">
+              <div className="flex flex-wrap gap-1.5">
+                {workflows?.map((w) => {
+                  const on = edit.allowed_workflows?.includes(w.key)
+                  return <button key={w.key} type="button" onClick={() => setEdit({ ...edit, allowed_workflows: on ? edit.allowed_workflows!.filter((k) => k !== w.key) : [...(edit.allowed_workflows ?? []), w.key] })}
+                    className={`rounded-full border px-2 py-0.5 font-mono text-[11px] ${on ? 'border-indigo-300 bg-indigo-50 text-indigo-700' : 'border-slate-200 text-slate-500'}`}>{w.key}</button>
+                })}
+              </div>
+            </Field>
+            <Switch checked={edit.enabled !== false} onChange={(v) => setEdit({ ...edit, enabled: v })} label={<span className="text-xs">Enabled (accepts new orders)</span>} />
           </div>
         </Dialog>
       )}

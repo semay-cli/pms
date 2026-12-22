@@ -124,12 +124,14 @@ sequenceDiagram
   participant E as Engine.Initiate
   participant S as store
   participant B as broker
-  API->>E: InitiateRequest{workflow_key, payload, idempotency_key, external_ref, metadata}
-  E->>S: GetOrderByIdempotencyKey (fast path)
+  API->>E: InitiateRequest{workflow_key, payload, idempotency_key, channel, external_ref, metadata}
+  E->>E: channel = body / X-Channel / DEFAULT_CHANNEL (400 if CHANNEL_REQUIRED); fingerprint = sha256(workflow, version, payload, external_ref)
+  E->>S: GetOrderByIdempotencyKey(channel, key) (fast path)
   alt key exists
     S-->>E: existing order
-    E-->>API: (order, replay=true) → HTTP 200
+    E-->>API: same fingerprint → (order, replay=true) → HTTP 200 · different → ErrUnprocessable → 422
   end
+  E->>S: GetChannel(channel): must exist, be enabled and allow the workflow (else 422)
   E->>S: ResolveVersion(key, version, allow_draft)
   E->>E: check start stage, payload JSON, settings.required_fields (mapping.Lookup)
   rect rgb(235,245,255)
@@ -139,8 +141,8 @@ sequenceDiagram
   E->>S: AddEvent order.initiated
   E->>E: outbox += stage.execute(start, run_seq, attempt 1) + event order.initiated
   end
-  alt unique violation on idempotency_key (a concurrent duplicate)
-    E->>S: GetOrderByIdempotencyKey → return existing, replay=true
+  alt unique violation on (channel, idempotency_key) (a concurrent duplicate)
+    E->>S: GetOrderByIdempotencyKey → idempotentReplay (fingerprint check)
   end
   E->>B: flush → Publish(stage.execute)
   E-->>API: (order, replay=false) → HTTP 202
@@ -309,10 +311,18 @@ All of them run in one transaction that locks the order row first.
 
 | Op | Allowed from | What it does | Bumps `run_seq` |
 |---|---|---|---|
-| `Retry` | FAILED, CANCELLED; COMPLETED only with `stage_key`; others need `force` | Deep-merges `payload_overrides` into `payload` and `context.order`; cancels pending tasks and open executions; resets error, `completed_at` and `step_count`; status RUNNING; queues `stage.execute(stage)` with attempt 1. The stage defaults to failed → current → start | yes |
+| `Retry` | FAILED, CANCELLED; COMPLETED only with `stage_key`; others need `force`. **409 if the restart stage is `retryable: false`** | Deep-merges `payload_overrides` into `payload` and `context.order`; cancels pending tasks and open executions; resets error, `completed_at` and `step_count`; status RUNNING; queues `stage.execute(stage)` with attempt 1. The stage defaults to failed → current → start | yes |
 | `Cancel` | any non-terminal | Cancels tasks and open executions; status CANCELLED with reason and by. With `compensate` and `settings.compensation_stage_key` set, it queues `stage.execute(comp, compensation=true)` | yes |
-| `Skip` | anything but COMPLETED/CANCELLED | Cancels tasks and open executions as SKIPPED; inserts a SKIPPED execution with your `output`; `steps.key = {status SKIPPED, outcome, output, skipped_by}`; routes on your `outcome` (default success) | yes |
-| `Resume` | not WAITING_APPROVAL | `Retry(stage_key = current, force = true)` | yes (through Retry) |
+| `Skip` | anything but COMPLETED/CANCELLED. **409 if the stage is `skippable: false`** | Emits `stage.skipped`. Cancels tasks and open executions as SKIPPED; inserts a SKIPPED execution with your `output`; `steps.key = {status SKIPPED, outcome, output, skipped_by}`; routes on your `outcome` (default success) | yes |
+| `Resume` | not WAITING_APPROVAL | `Retry(stage_key = current, force = true)`, so the `retryable` rule applies | yes (through Retry) |
+
+Automatic retries in `applyResult` also check `stage.CanRetry()`. A non-retryable stage routes its failure immediately and records
+`stage.retry_disabled` when the policy would otherwise have retried. Every operation endpoint also accepts an `Idempotency-Key`
+(API middleware, [OPERATIONS.md §2](../OPERATIONS.md#2-idempotency)), so a client retrying a `retry` call doesn't start two runs.
+
+**Logging**: `HandleMessage` attaches a logger with `msg_id`, `order_id`, `stage`, `run_seq` and `attempt` to the context. `executeStage` adds
+`reference`, `workflow_key`, `channel` and `stage_type`, and logs `stage started`, `stage executed` and `stage execution failed`. `flush` logs every committed
+lifecycle event (`logLifecycle`), so a log line never describes a rolled-back change.
 
 **Compensation runs** are flagged `compensation=true`. `messageCurrent` accepts them only while the order is CANCELLED,
 `max_steps` doesn't apply, the order status stays CANCELLED, and the chain ends with a `compensation.finished` event.

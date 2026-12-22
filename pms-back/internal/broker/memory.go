@@ -3,9 +3,11 @@ package broker
 import (
 	"context"
 	"errors"
-	"log/slog"
+	"fmt"
 	"sync"
 	"time"
+
+	"go.uber.org/zap"
 
 	"pms/internal/domain"
 )
@@ -18,9 +20,15 @@ type Memory struct {
 	dlq    []DeadLetter
 	events []map[string]any
 	closed bool
+	log    *zap.Logger
 }
 
-func NewMemory() *Memory { return &Memory{ch: make(chan *domain.EngineMessage, 10000)} }
+func NewMemory(log *zap.Logger) *Memory {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	return &Memory{ch: make(chan *domain.EngineMessage, 10000), log: log.Named("broker")}
+}
 
 func (m *Memory) Publish(_ context.Context, msg *domain.EngineMessage, delay time.Duration) error {
 	cp := *msg
@@ -75,7 +83,14 @@ func (m *Memory) Consume(ctx context.Context, handler Handler, concurrency int) 
 }
 
 func (m *Memory) handle(ctx context.Context, handler Handler, msg *domain.EngineMessage) {
-	err := handler(ctx, msg)
+	err := func() (err error) {
+		defer func() {
+			if p := recover(); p != nil {
+				err = fmt.Errorf("%w: handler panic: %v", ErrPoison, p)
+			}
+		}()
+		return handler(ctx, msg)
+	}()
 	if err == nil {
 		return
 	}
@@ -83,10 +98,11 @@ func (m *Memory) handle(ctx context.Context, handler Handler, msg *domain.Engine
 		m.mu.Lock()
 		m.dlq = append(m.dlq, DeadLetter{Message: *msg, Reason: err.Error()})
 		m.mu.Unlock()
-		slog.Error("message dead-lettered", "type", msg.Type, "order", msg.OrderID, "err", err)
+		m.log.Error("message dead-lettered", msgLogFields(msg, err)...)
 		return
 	}
 	msg.Redeliveries++
+	m.log.Warn("transient handler error, redelivering", msgLogFields(msg, err)...)
 	_ = m.Publish(ctx, msg, time.Duration(msg.Redeliveries)*2*time.Second)
 }
 

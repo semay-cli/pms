@@ -5,12 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strconv"
 	"sync"
 	"time"
 
 	amqp "github.com/rabbitmq/amqp091-go"
+
+	"go.uber.org/zap"
 
 	"pms/internal/domain"
 )
@@ -25,6 +26,7 @@ import (
 type Rabbit struct {
 	url    string
 	prefix string
+	log    *zap.Logger
 
 	mu       sync.Mutex
 	conn     *amqp.Connection
@@ -36,14 +38,17 @@ type Rabbit struct {
 func (r *Rabbit) name(s string) string { return r.prefix + "." + s }
 
 // NewRabbit connects (retrying for up to ~60s) and declares the topology.
-func NewRabbit(ctx context.Context, url, prefix string) (*Rabbit, error) {
-	r := &Rabbit{url: url, prefix: prefix}
+func NewRabbit(ctx context.Context, url, prefix string, log *zap.Logger) (*Rabbit, error) {
+	if log == nil {
+		log = zap.NewNop()
+	}
+	r := &Rabbit{url: url, prefix: prefix, log: log.Named("broker")}
 	var err error
 	for i := 0; i < 30; i++ {
 		if err = r.connect(); err == nil {
 			return r, nil
 		}
-		slog.Warn("rabbitmq not ready, retrying", "err", err)
+		r.log.Warn("rabbitmq not ready, retrying", zap.Int("try", i+1), zap.Error(err))
 		select {
 		case <-ctx.Done():
 			return nil, ctx.Err()
@@ -74,7 +79,7 @@ func (r *Rabbit) connect() error {
 	r.conn, r.pubCh = conn, ch
 	r.confirms = ch.NotifyPublish(make(chan amqp.Confirmation, 1))
 	go r.watch(conn)
-	slog.Info("rabbitmq connected", "prefix", r.prefix)
+	r.log.Info("rabbitmq connected", zap.String("prefix", r.prefix))
 	return nil
 }
 
@@ -87,7 +92,7 @@ func (r *Rabbit) watch(conn *amqp.Connection) {
 	if r.closed {
 		return
 	}
-	slog.Error("rabbitmq connection lost, reconnecting", "err", e)
+	r.log.Error("rabbitmq connection lost, reconnecting", zap.Any("reason", e))
 	for !r.closed {
 		if err := r.connect(); err == nil {
 			return
@@ -197,7 +202,7 @@ func (r *Rabbit) Consume(ctx context.Context, handler Handler, concurrency int) 
 		if ctx.Err() != nil {
 			return nil
 		}
-		slog.Warn("consumer stopped, restarting", "err", err)
+		r.log.Warn("consumer stopped, restarting", zap.Error(err))
 		time.Sleep(2 * time.Second)
 	}
 	return nil
@@ -247,7 +252,7 @@ func (r *Rabbit) consumeOnce(ctx context.Context, handler Handler, concurrency i
 func (r *Rabbit) dispatch(ctx context.Context, handler Handler, d amqp.Delivery) {
 	var msg domain.EngineMessage
 	if err := json.Unmarshal(d.Body, &msg); err != nil {
-		slog.Error("undecodable message dead-lettered", "err", err)
+		r.log.Error("undecodable message dead-lettered", zap.Error(err), zap.ByteString("body", truncate(d.Body, 512)))
 		_ = d.Nack(false, false)
 		return
 	}
@@ -264,12 +269,12 @@ func (r *Rabbit) dispatch(ctx context.Context, handler Handler, d amqp.Delivery)
 		return
 	}
 	if errors.Is(err, ErrPoison) || msg.Redeliveries >= MaxRedeliveries {
-		slog.Error("message dead-lettered", "type", msg.Type, "order", msg.OrderID, "err", err)
+		r.log.Error("message dead-lettered", msgLogFields(&msg, err)...)
 		_ = d.Nack(false, false) // -> DLX -> DLQ
 		return
 	}
 	msg.Redeliveries++
-	slog.Warn("transient handler error, redelivering", "type", msg.Type, "order", msg.OrderID, "attempt", msg.Redeliveries, "err", err)
+	r.log.Warn("transient handler error, redelivering", append(msgLogFields(&msg, err), zap.Duration("delay_ms", time.Duration(msg.Redeliveries)*2*time.Second))...)
 	if perr := r.Publish(ctx, &msg, time.Duration(msg.Redeliveries)*2*time.Second); perr != nil {
 		_ = d.Nack(false, true) // could not republish: let RabbitMQ requeue
 		return
@@ -387,4 +392,16 @@ func (r *Rabbit) Close() error {
 		return r.conn.Close()
 	}
 	return nil
+}
+
+func truncate(b []byte, n int) []byte {
+	if len(b) > n {
+		return b[:n]
+	}
+	return b
+}
+
+func msgLogFields(m *domain.EngineMessage, err error) []zap.Field {
+	return []zap.Field{zap.String("msg_id", m.ID), zap.String("msg_type", m.Type), zap.String("order_id", m.OrderID),
+		zap.String("stage", m.StageKey), zap.Int("run_seq", m.RunSeq), zap.Int("redeliveries", m.Redeliveries), zap.Error(err)}
 }

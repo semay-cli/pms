@@ -33,6 +33,19 @@ export function Dashboard() {
           return t.to ? <Link key={t.label} to={t.to}>{body}</Link> : <div key={t.label}>{body}</div>
         })}
       </div>
+      {stats?.by_channel && Object.keys(stats.by_channel).length > 0 && (
+        <Card className="mt-6">
+          <CardHeader title="Orders by channel" subtitle="Where orders were initiated from (all time)" />
+          <div className="flex flex-wrap gap-2 p-4">
+            {Object.entries(stats.by_channel).sort((a, b) => b[1] - a[1]).map(([ch, n]) => (
+              <Link key={ch} to={`/orders?channel=${encodeURIComponent(ch)}`} className="rounded-lg border border-slate-200 px-3 py-2 hover:bg-slate-50">
+                <div className="text-lg font-semibold tabular-nums">{n}</div>
+                <div className="font-mono text-[11px] text-slate-500">{ch}</div>
+              </Link>
+            ))}
+          </div>
+        </Card>
+      )}
       <Card className="mt-6">
         <CardHeader title="Recent orders" actions={<Link to="/orders" className="text-xs font-medium text-indigo-600">View all →</Link>} />
         <table className="w-full text-sm">

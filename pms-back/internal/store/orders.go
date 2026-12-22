@@ -14,14 +14,14 @@ import (
 
 // ---------------------------------------------------------------------- orders
 
-const orderCols = `id, reference, external_ref, idempotency_key, workflow_id, version_id, workflow_key, version, status,
+const orderCols = `id, reference, external_ref, idempotency_key, channel, idempotency_fingerprint, workflow_id, version_id, workflow_key, version, status,
 	business_status, current_stage_key, failed_stage_key, payload, context, metadata, run_seq, step_count, error,
 	cancel_reason, cancelled_by, created_by, created_at, updated_at, completed_at`
 
 func scanOrder(row pgx.Row, withContext bool) (*domain.Order, error) {
 	var o domain.Order
 	var payload, ctxb, meta []byte
-	err := row.Scan(&o.ID, &o.Reference, &o.ExternalRef, &o.IdempotencyKey, &o.WorkflowID, &o.VersionID, &o.WorkflowKey, &o.Version,
+	err := row.Scan(&o.ID, &o.Reference, &o.ExternalRef, &o.IdempotencyKey, &o.Channel, &o.IdempotencyFingerprint, &o.WorkflowID, &o.VersionID, &o.WorkflowKey, &o.Version,
 		&o.Status, &o.BusinessStatus, &o.CurrentStageKey, &o.FailedStageKey, &payload, &ctxb, &meta, &o.RunSeq, &o.StepCount,
 		&o.Error, &o.CancelReason, &o.CancelledBy, &o.CreatedBy, &o.CreatedAt, &o.UpdatedAt, &o.CompletedAt)
 	if err != nil {
@@ -39,11 +39,15 @@ func scanOrder(row pgx.Row, withContext bool) (*domain.Order, error) {
 }
 
 func (s *Store) InsertOrder(ctx context.Context, q Querier, o *domain.Order) error {
+	if o.Channel == "" {
+		o.Channel = "api"
+	}
 	err := q.QueryRow(ctx, `INSERT INTO orders(reference, external_ref, idempotency_key, workflow_id, version_id, workflow_key, version,
-		status, current_stage_key, payload, context, metadata, created_by)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id, created_at, updated_at, run_seq`,
+		status, current_stage_key, payload, context, metadata, created_by, channel, idempotency_fingerprint)
+		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15) RETURNING id, created_at, updated_at, run_seq`,
 		o.Reference, o.ExternalRef, o.IdempotencyKey, o.WorkflowID, o.VersionID, o.WorkflowKey, o.Version, o.Status,
 		o.CurrentStageKey, jsonbOr(o.Payload, "{}"), jsonbOr(o.Context, "{}"), jsonbOr(o.Metadata, "{}"), o.CreatedBy,
+		o.Channel, o.IdempotencyFingerprint,
 	).Scan(&o.ID, &o.CreatedAt, &o.UpdatedAt, &o.RunSeq)
 	if err != nil && isUniqueViolation(err) {
 		return fmt.Errorf("%w: %v", ErrConflict, err)
@@ -68,8 +72,9 @@ func (s *Store) GetOrder(ctx context.Context, q Querier, idOrRef string, forUpda
 	return scanOrder(q.QueryRow(ctx, sql, idOrRef), true)
 }
 
-func (s *Store) GetOrderByIdempotencyKey(ctx context.Context, key string) (*domain.Order, error) {
-	return scanOrder(s.Pool.QueryRow(ctx, `SELECT `+orderCols+` FROM orders WHERE idempotency_key=$1`, key), true)
+// GetOrderByIdempotencyKey finds the order created by (channel, key).
+func (s *Store) GetOrderByIdempotencyKey(ctx context.Context, channel, key string) (*domain.Order, error) {
+	return scanOrder(s.Pool.QueryRow(ctx, `SELECT `+orderCols+` FROM orders WHERE channel=$1 AND idempotency_key=$2`, channel, key), true)
 }
 
 func looksLikeUUID(s string) bool {
@@ -90,6 +95,7 @@ func (s *Store) SaveOrder(ctx context.Context, q Querier, o *domain.Order) error
 type OrderFilter struct {
 	Status      string
 	WorkflowKey string
+	Channel     string
 	Search      string
 	Limit       int
 	Offset      int
@@ -107,6 +113,9 @@ func (s *Store) ListOrders(ctx context.Context, f OrderFilter) ([]domain.Order, 
 	}
 	if f.WorkflowKey != "" {
 		add("workflow_key=$%d", f.WorkflowKey)
+	}
+	if f.Channel != "" {
+		add("channel=$%d", f.Channel)
 	}
 	if f.Search != "" {
 		add("(reference ILIKE '%%'||$%[1]d||'%%' OR external_ref ILIKE '%%'||$%[1]d||'%%' OR id::text=$%[1]d)", f.Search)
@@ -141,13 +150,14 @@ func (s *Store) ListOrders(ctx context.Context, f OrderFilter) ([]domain.Order, 
 
 type Stats struct {
 	ByStatus         map[string]int `json:"by_status"`
+	ByChannel        map[string]int `json:"by_channel"`
 	PendingApprovals int            `json:"pending_approvals"`
 	Workflows        int            `json:"workflows"`
 	Last24h          int            `json:"last_24h"`
 }
 
 func (s *Store) Stats(ctx context.Context) (*Stats, error) {
-	st := &Stats{ByStatus: map[string]int{}}
+	st := &Stats{ByStatus: map[string]int{}, ByChannel: map[string]int{}}
 	rows, err := s.Pool.Query(ctx, `SELECT status, count(*) FROM orders GROUP BY status`)
 	if err != nil {
 		return nil, err
@@ -162,6 +172,16 @@ func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 		st.ByStatus[k] = n
 	}
 	rows.Close()
+	if rows, err := s.Pool.Query(ctx, `SELECT channel, count(*) FROM orders GROUP BY channel`); err == nil {
+		for rows.Next() {
+			var k string
+			var n int
+			if rows.Scan(&k, &n) == nil {
+				st.ByChannel[k] = n
+			}
+		}
+		rows.Close()
+	}
 	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM approval_tasks WHERE status='pending'`).Scan(&st.PendingApprovals)
 	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM workflows`).Scan(&st.Workflows)
 	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM orders WHERE created_at > now()-interval '24 hours'`).Scan(&st.Last24h)

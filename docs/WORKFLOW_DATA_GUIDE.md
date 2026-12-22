@@ -114,6 +114,7 @@ curl -s http://localhost:8080/api/v1/orders/initiate \
 |---|---|---|
 | **202** | New order accepted | `{"order_id":"ace74a23-…","reference":"ORD-20261222-4US3X7","status":"PENDING","workflow_key":"order_fulfillment","version":1,"current_stage":"order_received","idempotent_replay":false,"tracking_url":"/api/v1/orders/ace74a23-…"}` |
 | **200** | Same idempotency key again | the same shape with `"idempotent_replay": true` and the order's *current* status, e.g. `"status":"COMPLETED","current_stage":"mark_fulfilled"` |
+| **422** | Channel unknown / disabled / not allowed for the workflow, or the idempotency key was already used with a different payload | `{"error":"unprocessable: channel \"legacy_pos\" is disabled","status":422}` ([OPERATIONS.md](OPERATIONS.md#3-channels)) |
 | 400 | Missing required field | `{"error":"invalid request: payload field \"customer.id\" is required","status":400}` |
 | 404 | Unknown key or nothing published | `{"error":"not found: no runnable version for workflow \"nope\" (publish one first)","status":404}` |
 | 401 / 403 | No or invalid token / missing role | `{"error":"…","status":401}` |
@@ -219,7 +220,7 @@ The other top-level keys:
 |---|---|---|
 | `order.*` | The initiate payload, plus any retry overrides | `order.customer.id`, `order.items[0].sku` |
 | `steps.<key>.*` | As above, for every stage that has run | `steps.credit_check.output.credit_score` |
-| `meta.*` | Order facts | `meta.reference` (ORD-…), `meta.order_id` (uuid), `meta.external_ref`, `meta.workflow_key`, `meta.version`, `meta.created_by`, `meta.created_at` |
+| `meta.*` | Order facts | `meta.reference` (ORD-…), `meta.order_id` (uuid), `meta.channel` (web, mobile, partner…), `meta.external_ref`, `meta.workflow_key`, `meta.version`, `meta.created_by`, `meta.created_at` |
 | `vars.*` | Global variables (Settings → Variables), injected at run time and **never stored** in the order | `vars.MOCK_REST_URL`, `vars.MOCK_API_KEY` |
 | `fn.*` | Helpers | `fn.now`, `fn.uuid`, `fn.date`, `fn.unix`, `fn.unix_ms` |
 | `input.*` | The current stage's *Inputs* tab values (also stored as `steps.<key>.input`) | |

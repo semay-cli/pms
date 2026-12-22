@@ -166,7 +166,23 @@ type Stage struct {
 	SampleResponse json.RawMessage `json:"sample_response,omitempty"`
 	Inputs         []Mapping       `json:"inputs"`
 	Outputs        []Mapping       `json:"outputs"`
+	// Operator controls. nil means true (definitions written before these
+	// flags existed keep their behaviour).
+	//   Skippable=false: the stage cannot be skipped (POST /orders/:id/skip).
+	//   Retryable=false: no automatic retries (retry_policy is ignored) and
+	//   no manual retry/resume that would re-execute this stage.
+	Skippable *bool `json:"skippable,omitempty"`
+	Retryable *bool `json:"retryable,omitempty"`
 }
+
+// CanSkip reports whether operators may skip the stage.
+func (s *Stage) CanSkip() bool { return s.Skippable == nil || *s.Skippable }
+
+// CanRetry reports whether the stage may be re-executed (automatically or manually).
+func (s *Stage) CanRetry() bool { return s.Retryable == nil || *s.Retryable }
+
+// BoolPtr is a helper for optional flags.
+func BoolPtr(b bool) *bool { return &b }
 
 type Transition struct {
 	ID           string `json:"id,omitempty"`
@@ -207,30 +223,34 @@ func (v *WorkflowVersion) Outgoing(key string) []Transition {
 // ------------------------------------------------------------------- runtime
 
 type Order struct {
-	ID              string          `json:"id"`
-	Reference       string          `json:"reference"`
-	ExternalRef     *string         `json:"external_ref,omitempty"`
-	IdempotencyKey  *string         `json:"idempotency_key,omitempty"`
-	WorkflowID      string          `json:"workflow_id"`
-	VersionID       string          `json:"version_id"`
-	WorkflowKey     string          `json:"workflow_key"`
-	Version         int             `json:"version"`
-	Status          string          `json:"status"`
-	BusinessStatus  string          `json:"business_status"`
-	CurrentStageKey string          `json:"current_stage_key"`
-	FailedStageKey  string          `json:"failed_stage_key"`
-	Payload         json.RawMessage `json:"payload"`
-	Context         map[string]any  `json:"context,omitempty"`
-	Metadata        map[string]any  `json:"metadata"`
-	RunSeq          int             `json:"run_seq"`
-	StepCount       int             `json:"step_count"`
-	Error           string          `json:"error"`
-	CancelReason    string          `json:"cancel_reason"`
-	CancelledBy     string          `json:"cancelled_by"`
-	CreatedBy       string          `json:"created_by"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
-	CompletedAt     *time.Time      `json:"completed_at,omitempty"`
+	ID             string  `json:"id"`
+	Reference      string  `json:"reference"`
+	ExternalRef    *string `json:"external_ref,omitempty"`
+	IdempotencyKey *string `json:"idempotency_key,omitempty"`
+	// Channel the order was initiated from (web, mobile, partner, ...).
+	Channel string `json:"channel"`
+	// sha256 of the initiate request, to reject key reuse with another body.
+	IdempotencyFingerprint *string         `json:"-"`
+	WorkflowID             string          `json:"workflow_id"`
+	VersionID              string          `json:"version_id"`
+	WorkflowKey            string          `json:"workflow_key"`
+	Version                int             `json:"version"`
+	Status                 string          `json:"status"`
+	BusinessStatus         string          `json:"business_status"`
+	CurrentStageKey        string          `json:"current_stage_key"`
+	FailedStageKey         string          `json:"failed_stage_key"`
+	Payload                json.RawMessage `json:"payload"`
+	Context                map[string]any  `json:"context,omitempty"`
+	Metadata               map[string]any  `json:"metadata"`
+	RunSeq                 int             `json:"run_seq"`
+	StepCount              int             `json:"step_count"`
+	Error                  string          `json:"error"`
+	CancelReason           string          `json:"cancel_reason"`
+	CancelledBy            string          `json:"cancelled_by"`
+	CreatedBy              string          `json:"created_by"`
+	CreatedAt              time.Time       `json:"created_at"`
+	UpdatedAt              time.Time       `json:"updated_at"`
+	CompletedAt            *time.Time      `json:"completed_at,omitempty"`
 }
 
 type StageExecution struct {
@@ -302,6 +322,32 @@ type Connection struct {
 	Description string    `json:"description"`
 	CreatedAt   time.Time `json:"created_at"`
 	UpdatedAt   time.Time `json:"updated_at"`
+}
+
+// Channel is a source of orders. Only enabled channels may initiate orders;
+// AllowedWorkflows (empty = any) restricts which workflows it may start.
+type Channel struct {
+	ID               string    `json:"id"`
+	Key              string    `json:"key"`
+	Name             string    `json:"name"`
+	Description      string    `json:"description"`
+	Enabled          bool      `json:"enabled"`
+	AllowedWorkflows []string  `json:"allowed_workflows"`
+	CreatedAt        time.Time `json:"created_at"`
+	UpdatedAt        time.Time `json:"updated_at"`
+}
+
+// Allows reports whether the channel may initiate workflowKey.
+func (c *Channel) Allows(workflowKey string) bool {
+	if len(c.AllowedWorkflows) == 0 {
+		return true
+	}
+	for _, k := range c.AllowedWorkflows {
+		if k == workflowKey || k == "*" {
+			return true
+		}
+	}
+	return false
 }
 
 type Variable struct {

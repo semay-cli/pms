@@ -323,6 +323,9 @@ func (s *Server) initiateOrder(c *fiber.Ctx) error {
 	if k := c.Get("Idempotency-Key"); k != "" && req.IdempotencyKey == "" {
 		req.IdempotencyKey = k
 	}
+	if ch := c.Get("X-Channel"); ch != "" && req.Channel == "" {
+		req.Channel = ch
+	}
 	if req.AllowDraft && !auth.Principal(c).HasRole(domain.RoleAdmin) {
 		return fiber.NewError(fiber.StatusForbidden, "only workflow_admin may run draft versions")
 	}
@@ -336,13 +339,13 @@ func (s *Server) initiateOrder(c *fiber.Ctx) error {
 	}
 	return c.Status(status).JSON(fiber.Map{
 		"order_id": o.ID, "reference": o.Reference, "status": o.Status, "workflow_key": o.WorkflowKey, "version": o.Version,
-		"current_stage": o.CurrentStageKey, "idempotent_replay": existing,
+		"current_stage": o.CurrentStageKey, "idempotent_replay": existing, "channel": o.Channel,
 		"tracking_url": "/api/v1/orders/" + o.ID,
 	})
 }
 
 func (s *Server) listOrders(c *fiber.Ctx) error {
-	f := store.OrderFilter{Status: c.Query("status"), WorkflowKey: c.Query("workflow"), Search: c.Query("q"),
+	f := store.OrderFilter{Status: c.Query("status"), WorkflowKey: c.Query("workflow"), Channel: c.Query("channel"), Search: c.Query("q"),
 		Limit: c.QueryInt("limit", 50), Offset: c.QueryInt("offset", 0)}
 	orders, total, err := s.Store.ListOrders(c.Context(), f)
 	if err != nil {
@@ -365,10 +368,18 @@ func (s *Server) getOrder(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
-	var current fiber.Map
+	// current/failed stage with the operator flags, so clients know whether
+	// skip / retry are allowed before trying.
+	var current, failed fiber.Map
 	if v, err := s.Engine.Version(ctx, o.VersionID); err == nil {
+		info := func(st *domain.Stage) fiber.Map {
+			return fiber.Map{"key": st.Key, "name": st.Name, "type": st.Type, "skippable": st.CanSkip(), "retryable": st.CanRetry()}
+		}
 		if st := v.StageByKey(o.CurrentStageKey); st != nil {
-			current = fiber.Map{"key": st.Key, "name": st.Name, "type": st.Type}
+			current = info(st)
+		}
+		if st := v.StageByKey(o.FailedStageKey); st != nil {
+			failed = info(st)
 		}
 	}
 	history := make([]fiber.Map, 0, len(execs))
@@ -380,7 +391,7 @@ func (s *Server) getOrder(c *fiber.Ctx) error {
 	if c.Query("include_context", "true") == "false" {
 		o.Context = nil
 	}
-	return c.JSON(fiber.Map{"order": o, "current_stage": current, "history": history, "approvals": tasks})
+	return c.JSON(fiber.Map{"order": o, "current_stage": current, "failed_stage": failed, "history": history, "approvals": tasks})
 }
 
 func (s *Server) retryOrder(c *fiber.Ctx) error {
@@ -571,6 +582,79 @@ func (s *Server) testConnection(c *fiber.Ctx) error {
 		return c.JSON(fiber.Map{"ok": false, "error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"ok": true})
+}
+
+// ---------------------------------------------------------------- channels
+
+var channelKeyRe = regexp.MustCompile(`^[a-z][a-z0-9_\-]{0,62}$`)
+
+func (s *Server) listChannels(c *fiber.Ctx) error {
+	cs, err := s.Store.ListChannels(c.Context())
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"items": cs, "default_channel": s.Cfg.DefaultChannel, "channel_required": s.Cfg.ChannelRequired})
+}
+
+func (s *Server) getChannel(c *fiber.Ctx) error {
+	ch, err := s.Store.GetChannel(c.Context(), c.Params("key"))
+	if err != nil {
+		return err
+	}
+	return c.JSON(ch)
+}
+
+// saveChannel creates (POST) or updates (PUT /channels/:key) a channel.
+func (s *Server) saveChannel(c *fiber.Ctx) error {
+	var ch domain.Channel
+	ch.Enabled = true
+	if err := json.Unmarshal(c.Body(), &ch); err != nil {
+		return bad("invalid JSON body")
+	}
+	ch.Key = strings.ToLower(strings.TrimSpace(ch.Key))
+	if k := c.Params("key"); k != "" {
+		if ch.Key != "" && ch.Key != k {
+			return bad("channel key cannot be changed (create a new channel instead)")
+		}
+		ch.Key = k
+		if _, err := s.Store.GetChannel(c.Context(), k); err != nil {
+			return err
+		}
+	} else if _, err := s.Store.GetChannel(c.Context(), ch.Key); err == nil {
+		return fiber.NewError(fiber.StatusConflict, fmt.Sprintf("channel %q already exists", ch.Key))
+	}
+	if !channelKeyRe.MatchString(ch.Key) {
+		return bad("key must be lower case letters, digits, _ or - and start with a letter")
+	}
+	if strings.TrimSpace(ch.Name) == "" {
+		ch.Name = ch.Key
+	}
+	clean := []string{}
+	for _, w := range ch.AllowedWorkflows {
+		if w = strings.TrimSpace(w); w != "" {
+			clean = append(clean, w)
+		}
+	}
+	ch.AllowedWorkflows = clean
+	out, err := s.Store.UpsertChannel(c.Context(), &ch)
+	if err != nil {
+		return err
+	}
+	status := fiber.StatusOK
+	if c.Method() == fiber.MethodPost {
+		status = fiber.StatusCreated
+	}
+	return c.Status(status).JSON(out)
+}
+
+func (s *Server) deleteChannel(c *fiber.Ctx) error {
+	if c.Params("key") == s.Cfg.DefaultChannel {
+		return fiber.NewError(fiber.StatusConflict, "the default channel (DEFAULT_CHANNEL) cannot be deleted; disable it instead")
+	}
+	if err := s.Store.DeleteChannel(c.Context(), c.Params("key")); err != nil {
+		return err
+	}
+	return c.SendStatus(fiber.StatusNoContent)
 }
 
 func (s *Server) listVariables(c *fiber.Ctx) error {

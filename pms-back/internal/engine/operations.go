@@ -197,8 +197,13 @@ func (e *Engine) Retry(ctx context.Context, orderID string, req RetryRequest, ac
 			return err
 		}
 		stageKey := firstNonEmpty(req.StageKey, o.FailedStageKey, o.CurrentStageKey, v.StartStageKey)
-		if v.StageByKey(stageKey) == nil {
+		st := v.StageByKey(stageKey)
+		if st == nil {
 			return fmt.Errorf("%w: stage %q does not exist", ErrInvalid, stageKey)
+		}
+		if !st.CanRetry() {
+			return fmt.Errorf("%w: stage %q is configured as not retryable; skip it (if skippable), cancel the order, or retry from another stage_key",
+				ErrState, stageKey)
 		}
 		if len(req.PayloadOverrides) > 0 {
 			var payload map[string]any
@@ -230,7 +235,7 @@ func (e *Engine) Retry(ctx context.Context, orderID string, req RetryRequest, ac
 			return err
 		}
 		ob.send(newMsg(domain.MsgExecuteStage, o.ID, stageKey, o.RunSeq, 1), 0)
-		ob.event("order.retried", orderEvent(o, nil))
+		ob.event("order.retried", orderEvent(o, map[string]any{"stage": stageKey, "by": actor}))
 		out = o
 		return nil
 	})
@@ -327,6 +332,9 @@ func (e *Engine) Skip(ctx context.Context, orderID string, req SkipRequest, acto
 		if stage == nil {
 			return fmt.Errorf("%w: stage %q not found", ErrInvalid, stageKey)
 		}
+		if !stage.CanSkip() {
+			return fmt.Errorf("%w: stage %q is configured as not skippable", ErrState, stageKey)
+		}
 		if err := e.Store.CancelPendingTasks(ctx, tx, o.ID); err != nil {
 			return err
 		}
@@ -356,6 +364,7 @@ func (e *Engine) Skip(ctx context.Context, orderID string, req SkipRequest, acto
 		setStep(o, stage.Key, map[string]any{"status": domain.ExecSkipped, "outcome": outcome, "output": mapping.Normalize(output),
 			"response": map[string]any{}, "skipped_by": actor}, false)
 		_ = e.Store.AddEvent(ctx, tx, o.ID, "stage.skipped", stage.Key, firstNonEmpty(req.Reason, "Skipped")+" → "+outcome, actor, nil)
+		ob.event("stage.skipped", orderEvent(o, map[string]any{"stage": stage.Key, "outcome": outcome, "by": actor, "reason": req.Reason}))
 		out = o
 		return e.route(ctx, tx, o, v, stage.Key, outcome, "", false, ob)
 	})

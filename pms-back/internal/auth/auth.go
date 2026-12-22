@@ -12,13 +12,13 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"log/slog"
 	"slices"
 	"strings"
 
 	"github.com/MicahParks/keyfunc/v3"
 	"github.com/gofiber/fiber/v2"
 	"github.com/golang-jwt/jwt/v5"
+	"go.uber.org/zap"
 
 	"pms/internal/config"
 	"pms/internal/domain"
@@ -34,7 +34,7 @@ type Auth struct {
 func New(ctx context.Context, cfg config.KeycloakConfig) (*Auth, error) {
 	a := &Auth{cfg: cfg}
 	if !cfg.Enabled {
-		slog.Warn("KEYCLOAK_ENABLED=false: authentication disabled, all requests run as the dev admin")
+		zap.L().Warn("KEYCLOAK_ENABLED=false: authentication disabled, all requests run as the dev admin")
 		return a, nil
 	}
 	kf, err := keyfunc.NewDefaultCtx(ctx, []string{cfg.JWKSURL()})
@@ -42,7 +42,7 @@ func New(ctx context.Context, cfg config.KeycloakConfig) (*Auth, error) {
 		return nil, fmt.Errorf("init JWKS from %s: %w", cfg.JWKSURL(), err)
 	}
 	a.kf = kf
-	slog.Info("keycloak auth enabled", "issuer", cfg.Issuer(), "jwks", cfg.JWKSURL())
+	zap.L().Info("keycloak auth enabled", zap.String("issuer", cfg.Issuer()), zap.String("jwks", cfg.JWKSURL()))
 	return a, nil
 }
 

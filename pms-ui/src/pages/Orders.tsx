@@ -5,7 +5,7 @@ import { Plus, RefreshCw, Search } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
-import { Button, Card, Dialog, Empty, Field, Input, PageHeader, Select, Textarea } from '@/components/ui'
+import { Badge, Button, Card, Dialog, Empty, Field, Input, PageHeader, Select, Textarea } from '@/components/ui'
 import { StatusBadge } from '@/components/common'
 import { fmtAgo, fmtDate, pretty, tryParse } from '@/lib/utils'
 
@@ -16,13 +16,15 @@ export function Orders() {
   const { hasRole } = useAuth()
   const status = params.get('status') ?? ''
   const workflow = params.get('workflow') ?? ''
+  const channel = params.get('channel') ?? ''
   const [q, setQ] = useState(params.get('q') ?? '')
   const [page, setPage] = useState(0)
   const [open, setOpen] = useState(false)
   const { data: workflows } = useQuery({ queryKey: ['workflows'], queryFn: api.workflows })
+  const { data: channels } = useQuery({ queryKey: ['channels'], queryFn: api.channels })
   const { data, refetch, isFetching } = useQuery({
-    queryKey: ['orders', status, workflow, params.get('q'), page],
-    queryFn: () => api.orders({ status, workflow, q: params.get('q') ?? '', limit: 25, offset: page * 25 }),
+    queryKey: ['orders', status, workflow, channel, params.get('q'), page],
+    queryFn: () => api.orders({ status, workflow, channel, q: params.get('q') ?? '', limit: 25, offset: page * 25 }),
     refetchInterval: 4000,
   })
   const setParam = (k: string, v: string) => {
@@ -48,18 +50,23 @@ export function Orders() {
             <option value="">All workflows</option>
             {workflows?.map((w) => <option key={w.id} value={w.key}>{w.name}</option>)}
           </Select>
+          <Select value={channel} onChange={(e) => setParam('channel', e.target.value)} className="w-44">
+            <option value="">All channels</option>
+            {channels?.items.map((c) => <option key={c.key} value={c.key}>{c.name}</option>)}
+          </Select>
           <Button variant="ghost" size="icon" onClick={() => refetch()}><RefreshCw className={`h-4 w-4 ${isFetching ? 'animate-spin' : ''}`} /></Button>
           <span className="ml-auto text-xs text-slate-500">{data?.total ?? 0} orders</span>
         </div>
         <table className="w-full text-sm">
           <thead className="bg-slate-50 text-left text-[11px] uppercase tracking-wide text-slate-500">
-            <tr><th className="px-4 py-2">Reference</th><th className="px-3 py-2">Workflow</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Business status</th><th className="px-3 py-2">Current stage</th><th className="px-3 py-2">External ref</th><th className="px-4 py-2 text-right">Created</th></tr>
+            <tr><th className="px-4 py-2">Reference</th><th className="px-3 py-2">Workflow</th><th className="px-3 py-2">Channel</th><th className="px-3 py-2">Status</th><th className="px-3 py-2">Business status</th><th className="px-3 py-2">Current stage</th><th className="px-3 py-2">External ref</th><th className="px-4 py-2 text-right">Created</th></tr>
           </thead>
           <tbody className="divide-y divide-slate-100">
             {data?.items.map((o) => (
               <tr key={o.id} className="hover:bg-slate-50">
                 <td className="px-4 py-2"><Link to={`/orders/${o.id}`} className="font-mono text-xs font-medium text-indigo-700">{o.reference}</Link></td>
                 <td className="px-3 py-2 text-xs">{o.workflow_key} <span className="text-slate-400">v{o.version}</span></td>
+                <td className="px-3 py-2"><Badge>{o.channel}</Badge></td>
                 <td className="px-3 py-2"><StatusBadge status={o.status} /></td>
                 <td className="px-3 py-2 text-xs text-slate-600">{o.business_status || '—'}</td>
                 <td className="px-3 py-2 font-mono text-xs text-slate-600">{o.current_stage_key}{o.error && <div className="max-w-xs truncate font-sans text-[11px] text-rose-600" title={o.error}>{o.error}</div>}</td>
@@ -92,8 +99,11 @@ function NewOrderDialog({ onClose }: { onClose: () => void }) {
   const [payload, setPayload] = useState('{}')
   const [extRef, setExtRef] = useState('')
   const [idem, setIdem] = useState('')
+  const [channel, setChannel] = useState('web')
   const [busy, setBusy] = useState(false)
   const wf = published.find((w) => w.key === key)
+  const { data: channels } = useQuery({ queryKey: ['channels'], queryFn: api.channels })
+  const usable = channels?.items.filter((c) => c.enabled && (c.allowed_workflows.length === 0 || c.allowed_workflows.includes(key))) ?? []
 
   useEffect(() => {
     if (!key && published.length) setKey(published[0].key)
@@ -111,7 +121,7 @@ function NewOrderDialog({ onClose }: { onClose: () => void }) {
     if (!p.ok) return toast.error(`Payload: ${p.error}`)
     setBusy(true)
     try {
-      const r = await api.initiate({ workflow_key: key, version: version ? Number(version) : undefined, payload: p.value ?? {}, external_ref: extRef || undefined }, idem || undefined)
+      const r = await api.initiate({ workflow_key: key, version: version ? Number(version) : undefined, payload: p.value ?? {}, external_ref: extRef || undefined, channel }, idem || undefined)
       toast.success(`Order ${r.reference} initiated`)
       nav(`/orders/${r.order_id}`)
     } catch (e: any) {
@@ -131,8 +141,14 @@ function NewOrderDialog({ onClose }: { onClose: () => void }) {
             </Select>
           </Field>
           <Field label="Version" hint="blank = latest published"><Input value={version} onChange={(e) => setVersion(e.target.value)} placeholder={wf ? `${wf.published_version}` : ''} /></Field>
+          <Field label="Channel" hint="where the order comes from">
+            <Select value={channel} onChange={(e) => setChannel(e.target.value)}>
+              {!usable.some((c) => c.key === channel) && <option value={channel}>{channel} (not allowed for this workflow)</option>}
+              {usable.map((c) => <option key={c.key} value={c.key}>{c.name} ({c.key})</option>)}
+            </Select>
+          </Field>
           <Field label="External reference"><Input value={extRef} onChange={(e) => setExtRef(e.target.value)} placeholder="e.g. ERP-12345" /></Field>
-          <Field label="Idempotency key" hint="optional"><Input value={idem} onChange={(e) => setIdem(e.target.value)} /></Field>
+          <Field label="Idempotency key" hint="optional · scoped per channel"><Input value={idem} onChange={(e) => setIdem(e.target.value)} /></Field>
           <p className="text-[11px] text-slate-500">Equivalent API call: <code>POST /api/v1/orders/initiate</code> with <code>{'{workflow_key, payload}'}</code>.</p>
         </div>
         <Field label="Payload (JSON)"><Textarea rows={20} value={payload} onChange={(e) => setPayload(e.target.value)} /></Field>

@@ -22,7 +22,7 @@ such as a new stage type, filter or operator.
 | `go.work` | | IDE convenience only. Docker builds use `GOWORK=off` |
 
 Backend packages and their single responsibilities:
-`config` env · `db` pool and migrations · `domain` types · `store` SQL · `mapping` templates and paths · `rules` conditions ·
+`config` env · `logging` zap setup + context loggers · `db` pool and migrations · `domain` types · `store` SQL · `mapping` templates and paths · `rules` conditions ·
 `xmljson` SOAP/XML · `executor` stage types and runner · `engine` orchestration · `broker` messaging · `auth` JWT · `api` HTTP · `seed` demo data.
 
 ## 3. Commands
@@ -49,7 +49,7 @@ docker compose up --build                 # + --profile auth for Keycloak
 
 Run all of these before declaring a task done: `go vet` plus `go test` for touched Go modules, and `npm run typecheck` plus `npm run build` for UI changes.
 When engine behaviour changes, run the end-to-end fixtures against a running stack: `./scripts/dev.sh` (once `--seed`),
-then `./scripts/fixtures.sh run`. It drives fake users through 20 flows via the public API and fails with the actual stage path
+then `./scripts/fixtures.sh run`. It drives fake users through 28 flows via the public API and fails with the actual stage path
 when a status or route changed. If a change is intentional, update `expect` in `pms-back/cmd/fixtures/data/scenarios.json` (see docs/FIXTURES.md).
 
 ## 4. Invariants — do not break
@@ -65,7 +65,9 @@ when a status or route changed. If a change is intentional, update `expect` in `
 9. **SQL safety.** Database-stage templates must become bound parameters (`executor.BuildSQL`). Never string-concatenate values into SQL.
 10. **Secrets.** Variables with `is_secret` are never returned by the API. Mask auth headers and secret values in stored requests (`maskHTTP`). Never log DSNs or tokens.
 11. **Business vs infrastructure errors.** A failed external call is a `Result{Status: failed}` (routed, retried per policy). Returning a Go `error` from `HandleMessage` means *infrastructure* failure: it is redelivered and eventually dead-lettered.
-12. **Context shape is an API.** `order.*`, `steps.<key>.{status,outcome,request,response,meta,output,error,attempt,input}`, `vars.*`, `meta.*`, `fn.*` are referenced by user-authored templates. Additive changes only.
+12. **Operator flags and channels are enforced in the engine**, not only in the UI: `Stage.CanRetry()` gates automatic retries plus Retry/Resume, `Stage.CanSkip()` gates Skip, and `Initiate` validates the channel. New operations that re-run or bypass a stage must check the same flags.
+13. **Idempotency.** Mutating endpoints go through the `Idempotency-Key` middleware. Handlers must stay deterministic for the same request and must not depend on being called twice. Initiate keys live on the order, scoped per channel.
+14. **Context shape is an API.** `order.*`, `steps.<key>.{status,outcome,request,response,meta,output,error,attempt,input}`, `vars.*`, `meta.*` (incl. `meta.channel`), `fn.*` are referenced by user-authored templates. Additive changes only.
 
 ## 5. Common tasks
 
@@ -91,7 +93,7 @@ Prefer seed data (`internal/seed/seed.go`, `workflows.go`) plus a scenario in `c
 
 ## 6. Conventions
 
-* Go: standard library style, `gofmt`, errors wrapped with `fmt.Errorf("…: %w", err)`, `context.Context` first, no global state outside `main`. Logging via `log/slog`.
+* Go: standard library style, `gofmt`, errors wrapped with `fmt.Errorf("…: %w", err)`, `context.Context` first, no global state outside `main`. Logging via **zap**: use the injected logger (`Engine.Log`, `Server.Log`, the broker's), or the request/message scoped one from `logging.From(ctx, fallback)`, which already carries `request_id` / `msg_id` / `order_id`. Use typed fields (`zap.String("stage", k)`) and `*_ms` names for durations. Never log secrets, DSNs, tokens or request bodies. `zap.L()` is only for startup code (auth, db, seed).
 * JSON fields are `snake_case` everywhere (DB jsonb, API, UI types).
 * Frontend: function components and hooks, React Query for server state (`queryKey` arrays like `['order', id]`), Tailwind utility classes, UI primitives from `components/ui.tsx`, `@/` path alias, strict TS with no unused locals. React Flow is `@xyflow/react` v13: change handlers receive **changesets** (`changes.getByType('position')`), not arrays.
 * Keep the engine generic. Don't add stage types or fields named after business concepts (order, inventory, credit).

@@ -1,0 +1,237 @@
+# Operations: logging, idempotency, channels and stage controls
+
+This guide covers four features that help you run and troubleshoot the engine:
+
+| Feature | What it gives you | Configure in |
+|---|---|---|
+| [Logging (zap)](#1-logging) | Structured logs to stdout, stderr and/or a rotating file, correlated by `request_id`, `order_id`, `reference`, `msg_id` | `.env` (`LOG_*`) |
+| [Idempotency](#2-idempotency) | Safe client retries: a repeated request runs once and gets the same answer | `Idempotency-Key` header, `IDEMPOTENCY_TTL_HOURS` |
+| [Channels](#3-channels) | Every order records where it came from (web, mobile, partner…); only configured channels are accepted | Settings → **Order channels**, `/api/v1/channels`, `DEFAULT_CHANNEL`, `CHANNEL_REQUIRED` |
+| [Stage controls](#4-stage-controls-skippable--retryable) | Per stage: may operators skip it? may it be retried (automatically or manually)? | Builder → stage → **Reliability** tab |
+
+Code: `internal/logging`, `internal/api/idempotency.go`, `internal/api/router.go` (`requestLogger`), `internal/store/channels.go`,
+`Engine.Initiate` / `Retry` / `Skip` / `applyResult`, migration `0002_channels_idempotency_stage_flags.sql`.
+
+---
+
+## 1. Logging
+
+The server uses [zap](https://github.com/uber-go/zap). Each output (sink) has its own format, so you can have a readable
+console and a JSON file at the same time.
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `LOG_LEVEL` | `info` | `debug` \| `info` \| `warn` \| `error` |
+| `LOG_OUTPUT` | `stdout` | Comma-separated sinks: `stdout`, `stderr`, `file` (for example `stdout,file`) |
+| `LOG_FORMAT` | `console` | Format of stdout/stderr: `console` (coloured in a terminal) or `json` |
+| `LOG_FILE` | `logs/pms-server.log` | File path. `./scripts/dev.sh` sets it to `.dev/logs/pms-server.json.log` |
+| `LOG_FILE_FORMAT` | `json` | Format of the file sink |
+| `LOG_FILE_MAX_SIZE_MB` / `_MAX_BACKUPS` / `_MAX_AGE_DAYS` / `_COMPRESS` | 100 / 5 / 14 / false | Rotation (lumberjack): rotate at the size, keep N files, delete old ones, gzip |
+| `LOG_HTTP_REQUESTS` | `writes` | Which API requests get an **info** line: `all`, `writes` (POST/PUT/PATCH/DELETE plus every 4xx/5xx), `errors`, `none`. The rest are logged at debug |
+
+Docker Compose defaults to JSON on stdout (`docker compose logs backend`).
+
+Typical setups:
+
+```bash
+# local: readable terminal + JSON file to grep
+LOG_OUTPUT=stdout,file LOG_LEVEL=info
+# chasing a bug: every message the worker receives, every queued message, every GET
+LOG_LEVEL=debug LOG_HTTP_REQUESTS=all
+# production behind a log shipper
+LOG_OUTPUT=stdout LOG_FORMAT=json
+```
+
+### What gets logged
+
+| Logger | Line | Level | Key fields |
+|---|---|---|---|
+| `http` | `http request` | info/debug, error for 5xx | `request_id`, `method`, `path`, `route`, `status`, `took_ms`, `ip`, `actor`, `channel`, `idempotency_key`, `idempotent_replay`, `error` |
+| `engine` | `message received` / `message handled` | debug | `msg_id`, `msg_type`, `order_id`, `stage`, `run_seq`, `attempt`, `queue_latency_ms`, `took_ms` |
+| `engine` | `message handling failed` | error | an infrastructure error: the broker redelivers, then dead-letters |
+| `engine` | `stage started` / `stage executed` / `stage execution failed` | info / info / warn | `reference`, `workflow_key`, `channel`, `stage_type`, `execution_id`, `result`, `outcome`, `http_status`, `missing_variables`, `error`, `retryable`, `took_ms` |
+| `engine` | `stage retry scheduled` | warn | `next_attempt`, `max_retries`, `delay_ms`, `error` |
+| `engine` | `order.initiated`, `order.completed`, `order.failed`, `order.cancelled`, `order.retried`, `stage.completed`, `stage.failed`, `stage.skipped`, `approval.requested` | info (warn for failures) | logged **after the commit**, from the outbox. `status`, `business_status`, `stage`, `outcome`, `by`, `reason` |
+| `engine` | `publish failed; order may be stalled` | error | the broker refused the message after 3 tries; use Resume |
+| `broker` | `transient handler error, redelivering` / `message dead-lettered` / `rabbitmq connection lost` | warn / error / error | `msg_id`, `redeliveries`, `delay_ms`, `error` |
+| `stdlib` | anything a dependency prints with the standard `log` package | info | |
+
+Every line also carries `service`, `env`, `caller` and `ts`. Durations are fractional milliseconds (`*_ms`).
+Secrets are never logged: requests are logged as method and path only, without headers or bodies.
+
+### Correlation
+
+* Every API response has an **`X-Request-ID`** header. Send your own to tie a client call to the server logs.
+* Lines logged while handling a request carry `request_id`. That includes `order.initiated`, `order.retried` and others raised by that request.
+* Lines logged while processing a broker message carry `msg_id` and `order_id`. Stage lines add `reference`.
+
+### Troubleshooting recipes (JSON file sink)
+
+```bash
+F=.dev/logs/pms-server.json.log
+# everything about one order, in order
+grep ORD-20261222-Y38NLA $F | jq -c '{ts, msg, stage, attempt, outcome, error}'
+# (order_id appears on every engine line; reference on stage/lifecycle lines)
+grep fbc7938b-e184-4a9e-93d1-e6ee826f221b $F | jq -r '[.ts,.msg,.stage,.result,.outcome,.error]|@tsv'
+# which stages fail most, and why
+jq -r 'select(.msg=="stage execution failed")|[.workflow_key,.stage,.error]|@tsv' $F | sort | uniq -c | sort -rn
+# slow external calls
+jq -c 'select(.msg=="stage executed" and .took_ms>1000)|{reference,stage,took_ms,http_status}' $F
+# templates referencing missing data
+jq -c 'select(.missing_variables)|{reference,stage,missing_variables}' $F
+# a client says "my call failed": find it by the request id they got back
+grep 7e7571ae-be6f-4b33-bb40-135590955807 $F
+# rejected initiates (bad channel, reused key, validation)
+jq -c 'select(.msg=="http request" and .status>=400)|{path,status,channel,actor,error}' $F
+# redeliveries / dead letters (infrastructure problems, not business failures)
+jq -c 'select(.logger=="broker")' $F
+```
+
+---
+
+## 2. Idempotency
+
+Networks fail after the server has acted. A client that retries must not create a second order or cancel twice.
+There are two mechanisms.
+
+### 2a. `POST /orders/initiate`: stored on the order
+
+The key comes from the `Idempotency-Key` header or the `idempotency_key` body field. It is **scoped per channel**: `mobile`
+and `partner` can both use key `123` without colliding.
+
+| Request | Result |
+|---|---|
+| First request with key K | 202, new order. K and a fingerprint of the request are stored on the order |
+| Same key, same request | **200**, the same order, `idempotent_replay: true` |
+| Same key, different request | **422** `idempotency_key "K" was already used for a different request (order ORD-…); use a new key` |
+
+The fingerprint is a sha256 of `workflow_key`, `version`, `payload` (canonical JSON, so key order and whitespace don't
+matter) and `external_ref`. **`metadata` is excluded**, so tracing data may change between attempts. Order keys never
+expire. Orders created before this feature have no fingerprint and are always replayed.
+
+### 2b. Every other POST / PUT / PATCH / DELETE: `Idempotency-Key` header
+
+This covers retry, cancel, skip, resume, approval decisions, and admin writes such as channels, variables and workflows.
+The middleware (`internal/api/idempotency.go`) stores the **first response** in table `idempotency_keys`, scoped per
+caller (principal subject):
+
+| Situation | Answer |
+|---|---|
+| First request | The handler runs and its status and body are stored for `IDEMPOTENCY_TTL_HOURS` (default 24) |
+| Same key, same method + path + body | The stored response is replayed with header **`Idempotent-Replayed: true`**. The handler does not run |
+| Same key, different request | **422** |
+| Same key while the first request is still running | **409** with `Retry-After: 1` |
+| Handler answered 5xx, 401 or 403 | Not stored, so the same key can be retried |
+| Handler answered another 4xx (e.g. 409 "order is COMPLETED") | Stored and replayed: the answer to that request doesn't change |
+
+A record left in "processing" by a crashed server is taken over after 2 minutes. Expired records are purged hourly.
+
+```bash
+curl -X POST localhost:8080/api/v1/orders/$ID/retry -H 'Idempotency-Key: retry-7f3a' -H 'Content-Type: application/json' -d '{}'
+# repeat it → same body, plus "Idempotent-Replayed: true"; the order was retried once (run_seq +1)
+```
+
+Client advice:
+* Generate one key per **intent** (for example a UUID for "retry order X now") and reuse it only for retries of that intent.
+* On 409 with `Retry-After`, wait and repeat.
+* On 422, don't retry. Use a new key for a new request.
+
+### 2c. Outbound: telling *other* services about retries
+
+Stage retries re-send the same request to external services. When a service supports it, pass a stable key, for example
+the order id or a value made from it. This is what the demo fulfillment stage does with `Idempotency-Key: {{meta.order_id}}`.
+When a call must never be repeated, also mark the stage **not retryable** (§4).
+
+---
+
+## 3. Channels
+
+A **channel** is a source of orders: the web console, a mobile app, a partner API or a batch import. Every order has
+one. It is shown in the UI, filterable, and available to templates as **`{{meta.channel}}`**.
+
+### How the channel is resolved on initiate
+
+1. The body field `"channel": "mobile"`, otherwise
+2. the header `X-Channel: mobile`, otherwise
+3. `DEFAULT_CHANNEL` (`api`). With `CHANNEL_REQUIRED=true`, a missing channel is a 400 instead.
+
+The channel must then **exist**, be **enabled** and **allow the workflow**. Otherwise the request is rejected with 422:
+
+```json
+{"error":"unprocessable: channel \"partner\" may not initiate workflow \"inventory_restock\" (allowed: order_fulfillment, credit_limit_review)","status":422}
+{"error":"unprocessable: channel \"legacy_pos\" is disabled","status":422}
+{"error":"unprocessable: unknown channel \"fax\" (configure it under Settings → Channels)","status":422}
+```
+
+The UI sends `channel: "web"`. The fixtures CLI sends the scenario's `channel`.
+
+### Configuring channels
+
+**Settings → Order channels**: add a channel, toggle it on or off, and pick the allowed workflows. No restart is needed. Or use the API (`workflow_admin`):
+
+```bash
+curl -X POST localhost:8080/api/v1/channels -H 'Content-Type: application/json' \
+  -d '{"key":"kiosk","name":"In-store kiosk","enabled":true,"allowed_workflows":["order_fulfillment"]}'
+curl -X PUT  localhost:8080/api/v1/channels/kiosk -H 'Content-Type: application/json' \
+  -d '{"name":"In-store kiosk","enabled":false,"allowed_workflows":[]}'     # disable
+curl localhost:8080/api/v1/channels                                       # list (+ default_channel, channel_required)
+curl 'localhost:8080/api/v1/orders?channel=mobile'                        # orders from one channel
+```
+
+| Field | Meaning |
+|---|---|
+| `key` | What callers send. Lower case letters, digits, `_` and `-`. Cannot be changed |
+| `enabled` | Disabled channels reject new orders. Existing orders are unaffected |
+| `allowed_workflows` | Empty means any workflow. Otherwise only these workflow keys |
+
+The migration creates `api` (the default) and `web` (the UI). `POST /admin/seed` (or `fixtures seed`) adds demo channels:
+`mobile`, `partner` (order_fulfillment and credit_limit_review only), `batch` (inventory_restock only) and `legacy_pos` (disabled).
+The default channel cannot be deleted; disable it instead. Deleting a channel keeps the key on its past orders.
+
+Where the channel shows up:
+* `orders.channel`, `GET /orders/:id`, the list filter `?channel=` and `GET /stats` → `by_channel`
+* in the context as `meta.channel`, so stages can route on it. For example, a decision rule `meta.channel equals partner` can send partner orders to an approval.
+* in every lifecycle event on `pms.events` (`channel` field) and in the engine log lines
+
+**Trust:** the channel is what the caller claims. Combine it with authentication (roles) if a channel must be restricted to
+particular clients. For example, give partners their own Keycloak client and check `meta.created_by` in a decision.
+
+---
+
+## 4. Stage controls: skippable / retryable
+
+Each stage has two operator flags (builder → stage → **Reliability** tab). Both default to **on**, so existing workflows behave as before.
+
+| Flag off | Effect |
+|---|---|
+| **Retryable** off (`"retryable": false`) | * **No automatic retries**: the retry policy is ignored, even for retryable errors such as a 503. The failure routes on `failure` immediately, and the event `stage.retry_disabled` is recorded.<br>* **No manual Retry or Resume that would re-run this stage** (409). Retrying from an *earlier* stage is still allowed; the flow passes through the stage again as a new run.<br>* Validation warns when `max_retries > 0` is set on such a stage. |
+| **Skippable** off (`"skippable": false`) | `POST /orders/:id/skip` for this stage is refused with 409 `stage "x" is configured as not skippable` |
+
+Use **retryable off** for calls that must never run twice, such as a non-idempotent payment capture or an irreversible
+external action. Use **skippable off** for stages whose outcome later stages depend on, such as credit checks or payments.
+A FAILED order on a stage that is neither retryable nor skippable can only be retried from an earlier stage or cancelled
+(with compensation, if configured).
+
+Visible in:
+* the canvas, as `no retry` / `no skip` chips;
+* the order page: Skip and Resume are disabled with a tooltip, and the retry dialog hides blocked stages;
+* `GET /orders/:id` → `current_stage` / `failed_stage` carry `skippable` and `retryable`.
+
+In the workflow JSON (export and import):
+
+```json
+{ "key": "capture_payment", "type": "rest", "retryable": false, "skippable": false, "retry_policy": { "max_retries": 0 }, "config": { … } }
+```
+
+Demo: the **Guarded Payment** workflow (`guarded_payment`). Run it with `"simulate_status": 503` to see a 503 that is
+not retried, and an order whose Retry and Skip are both refused. Fixture scenario `gp-capture-locked`.
+
+---
+
+## 5. Tests covering this
+
+| What | Where |
+|---|---|
+| Flag defaults, channel rules, fingerprint canonicalisation, validation warning | `pms-back/internal/engine/features_test.go` |
+| Sinks, levels, JSON file output, context loggers | `pms-back/internal/logging/logging_test.go` |
+| End to end: channels accepted and rejected, key replay and key reuse (422), operation replay, locked stage | `./scripts/fixtures.sh run -tag channels`, `-tag idempotency`, `-tag operator-controls` |

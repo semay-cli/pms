@@ -29,6 +29,7 @@ The stack must be running (`./scripts/dev.sh`, or Docker).
 
 * **Seeding happens only when you ask.** `SEED_DEMO` defaults to `false`; the server no longer seeds on start. `seed` is
   idempotent: workflows are matched by key, orders by idempotency key `seed-<name>`; existing ones are reported as `kept`.
+* **Both `seed` and `run` install missing demo workflows and channels first** (`POST /admin/seed`; existing ones are untouched).
 * **`run` is repeatable.** Each run uses keys `test-<name>-<timestamp>` and tags the orders with `metadata.fixture` / `metadata.fixture_run`.
 * **Stock.** Both `seed` and `run` first call the mock's `POST /api/admin/restock`, which resets warehouse stock to the
   baseline, so repeated runs can't drain it. Pass `-restock=false` to skip that step.
@@ -83,6 +84,11 @@ The stack must be running (`./scripts/dev.sh`, or Docker).
 | `credit_limit_review` | Two chained SOAP calls, XML attributes, a path-vs-value rule, an approval with **1h timeout → reject**, a REST body built from a **KV mapping** | erp_account (SOAP) → bureau_score (SOAP) → evaluate (decision) → finance_review (approval) → update_erp (REST) → notify → limit_raised / limit_denied |
 | `inventory_restock` | REST GET with a templated path, a rule comparing two context values, a **map** stage that builds an object, a **delay** (order shows WAITING), passing a whole object into a JSON body, **log** | stock_level (REST GET) → needs_restock (decision) → build_po (map) → supplier_wait (delay 5s) → send_po (REST) → log_po (log) → restock_ordered / stock_ok |
 | `resilience_demo` | **Retries with exponential backoff**, a **failure transition** to a fallback, a DB query routed on the **`empty`** outcome | lookup_customer (DB) →(empty)→ unknown_customer (log) → flaky_call (REST, 4 retries) →(failure)→ fallback (map) → degraded; success → healthy |
+| `guarded_payment` | **Stage controls**: a capture stage that is **not retryable and not skippable**, `{{meta.channel}}` in a request body | capture_payment (REST; `simulate_status` picks the mock's answer) → send_receipt (REST, skippable, 2 retries) → paid (set_status PAID) |
+
+**Demo channels** (created by `seed`; see [OPERATIONS.md](OPERATIONS.md#3-channels)): `api` (default) and `web` (UI) from the migration, plus `mobile`,
+`partner` (order_fulfillment and credit_limit_review only), `batch` (inventory_restock only) and `legacy_pos` (disabled).
+Scenarios without a `channel` use the default `api`.
 
 ## The scenarios
 
@@ -113,6 +119,15 @@ The stack must be running (`./scripts/dev.sh`, or Docker).
 | `res-flaky-retries` | resilience_demo | resilience | COMPLETED / UPSTREAM_OK or DEGRADED | 50% upstream failures → retries with backoff → usually UPSTREAM_OK (random) |
 | `res-fallback-degraded` | resilience_demo | resilience | COMPLETED / DEGRADED | Unknown customer (empty DB result) + upstream always down → fallback → DEGRADED |
 
+| `gp-paid-mobile` | guarded_payment | happy, channels, operator-controls | COMPLETED / PAID | Mobile app pays 120 EUR → capture → receipt → PAID |
+| `gp-capture-locked` | guarded_payment | failure, operator-controls | FAILED | Provider 503 → no automatic retry (stage not retryable) → FAILED; Olivia's retry and skip are both refused with 409 |
+| `ch-partner-order` | order_fulfillment | happy, channels, idempotency | COMPLETED / FULFILLED | Partner places a GOLD order; re-sending the same key returns the same order |
+| `ch-partner-not-allowed` | inventory_restock | channels, rejection | rejected 422 | Partner channel is not allowed to start inventory_restock |
+| `ch-disabled` | resilience_demo | channels, rejection | rejected 422 | Disabled channel `legacy_pos` |
+| `ch-unknown` | resilience_demo | channels, rejection | rejected 422 | Unknown channel `fax` |
+| `idem-key-reused` | resilience_demo | idempotency, resilience | COMPLETED / UPSTREAM_OK | Same idempotency key re-sent with a different payload → 422; the first order still completes |
+| `ops-idempotent-retry` | order_fulfillment | happy, failure, idempotency | COMPLETED / FULFILLED | SOAP fault → FAILED → the retry is sent twice with one `Idempotency-Key` → executed once, the second answer is a replay |
+
 `res-flaky-retries` is random by design. It accepts UPSTREAM_OK or DEGRADED, and every other scenario is deterministic.
 
 ## Add or change a scenario
@@ -126,14 +141,20 @@ Edit `pms-back/cmd/fixtures/data/scenarios.json`. There is no Go change and no r
   "title": "What a reader should expect",
   "tags": ["happy", "human"],
   "actor": "storefront",                   // persona that calls /orders/initiate
+  "channel": "mobile",                     // optional order channel (default: the server's DEFAULT_CHANNEL)
   "payload": { "...": "order payload" },
+  "replay": {},                            // optional: re-send initiate with the same key → must return the same order;
+                                           //   {"payload": {...}, "status": 422} → a different payload must be refused
   "steps": [                               // optional human/ops actions, in order
-    { "when": "WAITING_APPROVAL", "do": "approve", "as": "mary.manager", "body": { "comment": "ok" } }
+    { "when": "WAITING_APPROVAL", "do": "approve", "as": "mary.manager", "body": { "comment": "ok" } },
+    { "when": "FAILED", "do": "skip", "as": "olivia.ops", "expect_error": 409 },   // the action must be refused
+    { "when": "FAILED", "do": "retry", "as": "olivia.ops", "repeat": true }         // sent twice with one Idempotency-Key
   ],
   "expect": {
     "status": "COMPLETED",
     "business_status": "FULFILLED",         // or a list of acceptable values
     "path": ["order_received", "..."]       // optional: executed stage keys; retries collapsed
+    // or, for a request that must be refused: "rejected": 422, "error_contains": "disabled"
   },
   "timeout_s": 90                           // optional, default 90
 }

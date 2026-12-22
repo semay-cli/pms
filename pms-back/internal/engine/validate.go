@@ -42,6 +42,9 @@ func (e *Engine) Validate(v *domain.WorkflowVersion) []Issue {
 			add("error", s.Key, "unknown stage type %q", s.Type)
 		}
 		e.validateConfig(s, add)
+		if !s.CanRetry() && s.RetryPolicy.MaxRetries > 0 {
+			add("warning", s.Key, "stage is not retryable: its retry policy (max_retries=%d) is ignored", s.RetryPolicy.MaxRetries)
+		}
 	}
 	if v.StartStageKey == "" {
 		add("error", "", "no start stage selected")

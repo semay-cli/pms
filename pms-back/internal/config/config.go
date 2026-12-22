@@ -40,6 +40,35 @@ type Config struct {
 	DefaultHTTPTimeout time.Duration
 	// Allow executing SQL against the engine's own schema from DB stages.
 	AllowInternalSQL bool
+
+	Log LogConfig
+
+	// Channels: where orders come from (web, mobile, partner, ...).
+	// DefaultChannel is used when a caller sends neither "channel" nor
+	// X-Channel; with ChannelRequired the request is rejected instead.
+	DefaultChannel  string
+	ChannelRequired bool
+
+	// IdempotencyTTL is how long Idempotency-Key responses of operation
+	// endpoints (retry, cancel, skip, decisions, ...) are replayable.
+	IdempotencyTTL time.Duration
+}
+
+// LogConfig mirrors logging.Config (kept here so config has no zap import).
+type LogConfig struct {
+	Level      string
+	Outputs    []string
+	Format     string
+	File       string
+	FileFormat string
+	MaxSizeMB  int
+	MaxBackups int
+	MaxAgeDays int
+	Compress   bool
+	// HTTPRequests selects which API requests get an info line:
+	// all | writes (POST/PUT/PATCH/DELETE + every 4xx/5xx) | errors | none.
+	// The rest are logged at debug level.
+	HTTPRequests string
 }
 
 type KeycloakConfig struct {
@@ -101,6 +130,23 @@ func Load() Config {
 
 		DefaultHTTPTimeout: time.Duration(getInt("DEFAULT_HTTP_TIMEOUT_MS", 30000)) * time.Millisecond,
 		AllowInternalSQL:   getBool("ALLOW_INTERNAL_SQL", false),
+
+		Log: LogConfig{
+			Level:        get("LOG_LEVEL", "info"),
+			Outputs:      splitList(get("LOG_OUTPUT", "stdout")),
+			Format:       get("LOG_FORMAT", "console"),
+			File:         get("LOG_FILE", "logs/pms-server.log"),
+			FileFormat:   get("LOG_FILE_FORMAT", "json"),
+			MaxSizeMB:    getInt("LOG_FILE_MAX_SIZE_MB", 100),
+			MaxBackups:   getInt("LOG_FILE_MAX_BACKUPS", 5),
+			MaxAgeDays:   getInt("LOG_FILE_MAX_AGE_DAYS", 14),
+			Compress:     getBool("LOG_FILE_COMPRESS", false),
+			HTTPRequests: strings.ToLower(get("LOG_HTTP_REQUESTS", "writes")),
+		},
+
+		DefaultChannel:  strings.ToLower(get("DEFAULT_CHANNEL", "api")),
+		ChannelRequired: getBool("CHANNEL_REQUIRED", false),
+		IdempotencyTTL:  time.Duration(getInt("IDEMPOTENCY_TTL_HOURS", 24)) * time.Hour,
 	}
 }
 
@@ -109,6 +155,14 @@ func get(k, def string) string {
 		return v
 	}
 	return def
+}
+
+func splitList(v string) []string {
+	var out []string
+	for _, p := range strings.FieldsFunc(v, func(r rune) bool { return r == ',' || r == ' ' || r == ';' }) {
+		out = append(out, strings.ToLower(p))
+	}
+	return out
 }
 
 func getBool(k string, def bool) bool {

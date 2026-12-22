@@ -11,8 +11,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log/slog"
 	"strings"
+
+	"go.uber.org/zap"
 
 	"pms/internal/config"
 	"pms/internal/domain"
@@ -27,7 +28,14 @@ const SampleWorkflowKey = "order_fulfillment"
 func Run(ctx context.Context, s *store.Store, cfg config.Config) error {
 	// 1. mock lookup schema (demo "external" database)
 	if _, err := s.Pool.Exec(ctx, mockLookupSQL); err != nil {
-		slog.Warn("could not create mock_lookup schema (database stage demo will fail)", "err", err)
+		zap.L().Warn("could not create mock_lookup schema (database stage demo will fail)", zap.Error(err))
+	}
+
+	// 1b. demo order channels (created when missing; UI edits survive)
+	for _, c := range DemoChannels() {
+		if err := s.EnsureChannel(ctx, &c); err != nil {
+			return fmt.Errorf("seed channel %s: %w", c.Key, err)
+		}
 	}
 
 	// 2. global variables (only created when missing so UI edits survive restarts)
@@ -91,7 +99,7 @@ func ensureWorkflow(ctx context.Context, s *store.Store, d Demo) error {
 	if err := s.PublishVersion(ctx, v.ID, "seed"); err != nil {
 		return err
 	}
-	slog.Info("seeded demo workflow", "key", d.Key)
+	zap.L().Info("seeded demo workflow", zap.String("key", d.Key))
 	return nil
 }
 
@@ -359,5 +367,18 @@ func SampleDefinition() *domain.WorkflowVersion {
 			tr("fulfill_order", "notify_customer", "success", ""),
 			tr("notify_customer", "mark_fulfilled", "*", ""),
 		},
+	}
+}
+
+// DemoChannels are the sample order sources. "api" and "web" come from the
+// migration; these show per-channel restrictions.
+func DemoChannels() []domain.Channel {
+	return []domain.Channel{
+		{Key: "mobile", Name: "Mobile app", Description: "iOS / Android storefront", Enabled: true},
+		{Key: "partner", Name: "Partner API", Description: "B2B partners; may only place orders and credit reviews",
+			Enabled: true, AllowedWorkflows: []string{"order_fulfillment", "credit_limit_review"}},
+		{Key: "batch", Name: "Batch import", Description: "Nightly file imports (restocking only)",
+			Enabled: true, AllowedWorkflows: []string{"inventory_restock"}},
+		{Key: "legacy_pos", Name: "Legacy POS", Description: "Retired point-of-sale integration (disabled)", Enabled: false},
 	}
 }

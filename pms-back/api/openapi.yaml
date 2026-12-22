@@ -13,6 +13,19 @@ info:
     Machine clients use the client-credentials grant of client `pms-api`.
     When disabled, no header is needed (a dev admin is injected); `X-Dev-User` and `X-Dev-Roles`
     headers can be used to simulate other users.
+
+    **Channels**: orders record where they came from. Send `channel` in the initiate body or an
+    `X-Channel` header; without one `DEFAULT_CHANNEL` (`api`) is used (or 400 with `CHANNEL_REQUIRED=true`).
+    Unknown, disabled or not-allowed channels get **422**. Manage them under `/channels`.
+
+    **Idempotency**: every POST/PUT/PATCH/DELETE accepts an `Idempotency-Key` header. The first response
+    is stored per caller for `IDEMPOTENCY_TTL_HOURS` (24h) and replayed for repeats with the header
+    `Idempotent-Replayed: true`; the same key with a different request is **422**, a repeat while the
+    first request is still running is **409** with `Retry-After`. 5xx/401/403 answers are not stored.
+    `/orders/initiate` keeps its key on the order itself (durable, scoped per channel).
+
+    **Tracing**: every response carries `X-Request-ID` (send your own to correlate); it appears in the
+    server logs next to `order_id` / `reference`.
 servers:
   - url: /api/v1
 security:
@@ -68,13 +81,23 @@ paths:
       summary: Initiate a new order
       description: |
         Creates an order on the latest published version of `workflow_key` (or an explicit `version`) and
-        queues its start stage. Supports idempotency via the `Idempotency-Key` header or body field:
-        a repeated key returns the existing order with HTTP 200 and `idempotent_replay: true`.
+        queues its start stage.
+
+        * **Channel**: body `channel` or header `X-Channel` (default `DEFAULT_CHANNEL`). The channel must
+          exist, be enabled and allow the workflow, otherwise 422.
+        * **Idempotency**: `Idempotency-Key` header or `idempotency_key` body field, scoped per channel.
+          A repeated key with the same request (workflow, version, payload, external_ref — metadata is
+          ignored) returns the existing order with HTTP 200 and `idempotent_replay: true`; the same key
+          with a different request is 422.
+
         Roles: `operator`, `api_client`.
       parameters:
         - in: header
           name: Idempotency-Key
           schema: { type: string }
+        - in: header
+          name: X-Channel
+          schema: { type: string, example: mobile }
       requestBody:
         required: true
         content:
@@ -99,6 +122,7 @@ paths:
         '200': { description: Existing order returned for a repeated idempotency key }
         '400': { $ref: '#/components/responses/Error' }
         '404': { description: Workflow or runnable version not found }
+        '422': { description: 'Unknown / disabled / not allowed channel, or idempotency key reused with a different request' }
   /orders:
     get:
       tags: [Orders]
@@ -106,6 +130,7 @@ paths:
       parameters:
         - { in: query, name: status, schema: { $ref: '#/components/schemas/OrderStatus' } }
         - { in: query, name: workflow, schema: { type: string }, description: workflow key }
+        - { in: query, name: channel, schema: { type: string }, description: channel key }
         - { in: query, name: q, schema: { type: string }, description: reference / external ref / id }
         - { in: query, name: limit, schema: { type: integer, default: 50 } }
         - { in: query, name: offset, schema: { type: integer, default: 0 } }
@@ -141,6 +166,7 @@ paths:
         Starts a new run (run_seq + 1) from `stage_key` (default: the failed stage, else the current one).
         `payload_overrides` is deep-merged into the order payload (`order.*`). Queued messages from the
         previous run are discarded. RUNNING/WAITING orders require `force: true`.
+        Refused (409) when the restart stage is configured `retryable: false`.
       parameters: [{ $ref: '#/components/parameters/OrderId' }]
       requestBody:
         content:
@@ -154,7 +180,7 @@ paths:
             example: { stage_key: credit_check, payload_overrides: { customer: { id: CUST-004 } } }
       responses:
         '202': { description: Retry queued }
-        '409': { description: Order state does not allow retry }
+        '409': { description: Order state does not allow retry, or the stage is not retryable }
   /orders/{orderId}/cancel:
     post:
       tags: [Orders]
@@ -179,6 +205,7 @@ paths:
     post:
       tags: [Orders]
       summary: Skip a failed/waiting stage and continue with a chosen outcome
+      description: "Refused (409) when the stage is configured `skippable: false`."
       parameters: [{ $ref: '#/components/parameters/OrderId' }]
       requestBody:
         content:
@@ -190,13 +217,16 @@ paths:
                 outcome: { type: string, default: success }
                 output: { type: object, description: manual value for steps.<stage>.output }
                 reason: { type: string }
-      responses: { '200': { description: OK } }
+      responses:
+        '200': { description: OK }
+        '409': { description: Order state does not allow skip, or the stage is not skippable }
   /orders/{orderId}/resume:
     post:
       tags: [Orders]
       summary: Re-queue the current stage of a stalled order
+      description: "Refused (409) when the current stage is configured `retryable: false`."
       parameters: [{ $ref: '#/components/parameters/OrderId' }]
-      responses: { '200': { description: OK } }
+      responses: { '200': { description: OK }, '409': { description: Not stalled, or stage not retryable } }
   /orders/{orderId}/executions:
     get:
       tags: [Orders]
@@ -355,6 +385,35 @@ paths:
       tags: [Integration settings]
       parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
       responses: { '200': { description: '{ok, error}' } }
+  /channels:
+    get:
+      tags: [Integration settings]
+      summary: Order channels (plus default_channel, channel_required)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Channel' } }
+                  default_channel: { type: string }
+                  channel_required: { type: boolean }
+    post:
+      tags: [Integration settings]
+      summary: Create a channel (workflow_admin)
+      requestBody:
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/Channel' }
+            example: { key: mobile, name: Mobile app, enabled: true, allowed_workflows: [order_fulfillment] }
+      responses: { '201': { description: Created }, '409': { description: Exists } }
+  /channels/{key}:
+    parameters: [{ in: path, name: key, required: true, schema: { type: string } }]
+    get: { tags: [Integration settings], responses: { '200': { description: OK }, '404': { description: Not found } } }
+    put: { tags: [Integration settings], summary: Update (enable/disable, allowed workflows), responses: { '200': { description: OK } } }
+    delete: { tags: [Integration settings], summary: Delete (not the default channel), responses: { '204': { description: Deleted } } }
   /variables:
     get: { tags: [Integration settings], summary: Global variables (secret values hidden), responses: { '200': { description: OK } } }
     post: { tags: [Integration settings], summary: Create / upsert variable, responses: { '200': { description: OK } } }
@@ -401,11 +460,24 @@ components:
     OrderStatus:
       type: string
       enum: [PENDING, RUNNING, WAITING_APPROVAL, WAITING, COMPLETED, FAILED, CANCELLED]
+    Channel:
+      type: object
+      required: [key]
+      properties:
+        key: { type: string, pattern: '^[a-z][a-z0-9_-]*$' }
+        name: { type: string }
+        description: { type: string }
+        enabled: { type: boolean, default: true }
+        allowed_workflows: { type: array, items: { type: string }, description: 'empty = any workflow' }
+    StageRef:
+      type: object
+      properties: { key: { type: string }, name: { type: string }, type: { type: string }, skippable: { type: boolean }, retryable: { type: boolean } }
     InitiateRequest:
       type: object
       required: [workflow_key]
       properties:
         workflow_key: { type: string }
+        channel: { type: string, description: 'web, mobile, partner... (default DEFAULT_CHANNEL); X-Channel header also accepted' }
         version: { type: integer, description: omit for latest published }
         payload: { type: object, description: arbitrary JSON, available as order.* }
         external_ref: { type: string }
@@ -422,6 +494,7 @@ components:
         version: { type: integer }
         current_stage: { type: string }
         idempotent_replay: { type: boolean }
+        channel: { type: string }
         tracking_url: { type: string }
     Order:
       type: object
@@ -429,6 +502,7 @@ components:
         id: { type: string }
         reference: { type: string }
         external_ref: { type: string }
+        channel: { type: string }
         workflow_key: { type: string }
         version: { type: integer }
         status: { $ref: '#/components/schemas/OrderStatus' }
@@ -448,7 +522,8 @@ components:
       type: object
       properties:
         order: { $ref: '#/components/schemas/Order' }
-        current_stage: { type: object, properties: { key: { type: string }, name: { type: string }, type: { type: string } } }
+        current_stage: { $ref: '#/components/schemas/StageRef' }
+        failed_stage: { $ref: '#/components/schemas/StageRef' }
         history: { type: array, items: { type: object } }
         approvals: { type: array, items: { type: object } }
     StageExecution:
@@ -485,6 +560,8 @@ components:
           type: object
           properties: { max_retries: { type: integer }, backoff_ms: { type: integer }, backoff_multiplier: { type: number }, max_backoff_ms: { type: integer }, retry_all_errors: { type: boolean } }
         timeout_ms: { type: integer }
+        skippable: { type: boolean, default: true, description: 'false = POST /orders/{id}/skip is refused for this stage' }
+        retryable: { type: boolean, default: true, description: 'false = no automatic retries (retry_policy ignored) and no manual retry/resume of this stage' }
         position: { type: object, properties: { x: { type: number }, y: { type: number } } }
         inputs: { type: array, items: { $ref: '#/components/schemas/Mapping' } }
         outputs: { type: array, items: { $ref: '#/components/schemas/Mapping' } }

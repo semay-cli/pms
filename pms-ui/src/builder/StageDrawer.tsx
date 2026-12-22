@@ -75,9 +75,16 @@ export function StageDrawer({ version, stage, onChange, onClose, onDelete, ro, g
           {tab === 'outputs' && <OutputsTab stage={stage} ro={ro} onChange={onChange} />}
           {tab === 'reliability' && (
             <div className="space-y-4">
+              <div className="grid gap-2 rounded-lg border border-slate-200 bg-slate-50 p-3 md:grid-cols-2">
+                <Switch checked={stage.retryable !== false} disabled={ro} onChange={(v) => set({ retryable: v })}
+                  label={<span className="text-xs"><b>Retryable</b>: automatic retries (policy below) and manual Retry / Resume of this stage are allowed</span>} />
+                <Switch checked={stage.skippable !== false} disabled={ro} onChange={(v) => set({ skippable: v })}
+                  label={<span className="text-xs"><b>Skippable</b>: operators may skip this stage and continue with a chosen outcome</span>} />
+                {stage.retryable === false && <p className="text-[11px] text-amber-700 md:col-span-2">Not retryable: failures go straight to the <code>failure</code> transition (or FAILED). Use this for calls that must never run twice, e.g. a non-idempotent payment.</p>}
+              </div>
               <Field label="Timeout (ms)" hint="0 = server default (30s)"><Input type="number" value={stage.timeout_ms} disabled={ro} onChange={(e) => set({ timeout_ms: Number(e.target.value) })} className="w-40" /></Field>
               <div className="grid grid-cols-2 gap-3 md:grid-cols-4">
-                <Field label="Max retries"><Input type="number" min={0} value={stage.retry_policy.max_retries} disabled={ro} onChange={(e) => set({ retry_policy: { ...stage.retry_policy, max_retries: Number(e.target.value) } })} /></Field>
+                <Field label="Max retries"><Input type="number" min={0} value={stage.retry_policy.max_retries} disabled={ro || stage.retryable === false} onChange={(e) => set({ retry_policy: { ...stage.retry_policy, max_retries: Number(e.target.value) } })} /></Field>
                 <Field label="Backoff (ms)"><Input type="number" min={0} value={stage.retry_policy.backoff_ms} disabled={ro} onChange={(e) => set({ retry_policy: { ...stage.retry_policy, backoff_ms: Number(e.target.value) } })} /></Field>
                 <Field label="Multiplier"><Input type="number" step="0.5" min={1} value={stage.retry_policy.backoff_multiplier} disabled={ro} onChange={(e) => set({ retry_policy: { ...stage.retry_policy, backoff_multiplier: Number(e.target.value) } })} /></Field>
                 <Field label="Max backoff (ms)"><Input type="number" min={0} value={stage.retry_policy.max_backoff_ms} disabled={ro} onChange={(e) => set({ retry_policy: { ...stage.retry_policy, max_backoff_ms: Number(e.target.value) } })} /></Field>

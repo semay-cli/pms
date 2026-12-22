@@ -172,8 +172,8 @@ func (s *Store) ResolveVersion(ctx context.Context, workflowKey string, version 
 }
 
 func (s *Store) loadGraph(ctx context.Context, q Querier, v *domain.WorkflowVersion) error {
-	rows, err := q.Query(ctx, `SELECT id, key, name, type, description, config, retry_policy, timeout_ms, position, sample_response
-		FROM stages WHERE version_id=$1 ORDER BY sort_order, key`, v.ID)
+	rows, err := q.Query(ctx, `SELECT id, key, name, type, description, config, retry_policy, timeout_ms, position, sample_response,
+		skippable, retryable FROM stages WHERE version_id=$1 ORDER BY sort_order, key`, v.ID)
 	if err != nil {
 		return err
 	}
@@ -181,11 +181,14 @@ func (s *Store) loadGraph(ctx context.Context, q Querier, v *domain.WorkflowVers
 	for rows.Next() {
 		var st domain.Stage
 		var cfg, retry, pos, sample []byte
-		if err := rows.Scan(&st.ID, &st.Key, &st.Name, &st.Type, &st.Description, &cfg, &retry, &st.TimeoutMS, &pos, &sample); err != nil {
+		var skippable, retryable bool
+		if err := rows.Scan(&st.ID, &st.Key, &st.Name, &st.Type, &st.Description, &cfg, &retry, &st.TimeoutMS, &pos, &sample,
+			&skippable, &retryable); err != nil {
 			rows.Close()
 			return err
 		}
 		st.Config = cfg
+		st.Skippable, st.Retryable = domain.BoolPtr(skippable), domain.BoolPtr(retryable)
 		_ = json.Unmarshal(retry, &st.RetryPolicy)
 		_ = json.Unmarshal(pos, &st.Position)
 		if len(sample) > 0 {
@@ -327,10 +330,10 @@ func replaceGraph(ctx context.Context, tx pgx.Tx, versionID string, stages []dom
 		if len(cfg) == 0 {
 			cfg = json.RawMessage(`{}`)
 		}
-		if err := tx.QueryRow(ctx, `INSERT INTO stages(version_id,key,name,type,description,config,retry_policy,timeout_ms,position,sample_response,sort_order)
-			VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id`,
+		if err := tx.QueryRow(ctx, `INSERT INTO stages(version_id,key,name,type,description,config,retry_policy,timeout_ms,position,sample_response,sort_order,
+			skippable,retryable) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13) RETURNING id`,
 			versionID, st.Key, st.Name, st.Type, st.Description, []byte(cfg), jsonbOr(st.RetryPolicy, "{}"), st.TimeoutMS,
-			jsonbOr(st.Position, "{}"), jsonb(st.SampleResponse), i).Scan(&stageID); err != nil {
+			jsonbOr(st.Position, "{}"), jsonb(st.SampleResponse), i, st.CanSkip(), st.CanRetry()).Scan(&stageID); err != nil {
 			if isUniqueViolation(err) {
 				return fmt.Errorf("%w: duplicate stage key %q", ErrConflict, st.Key)
 			}

@@ -91,10 +91,14 @@ Schema `pms`. Migrations live in `internal/db/migrations` and are applied at sta
 | `stage_mappings` | `kind` input/output, name, expression, default_value, ordinal |
 | `connections` | Named DB connections: driver postgres/mysql, DSN (masked on read), `read_only` |
 | `variables` | Global `vars.*` key/value, `is_secret` |
-| `orders` | reference, external_ref, `idempotency_key` (unique), version pin, status, business_status, current/failed stage, `run_seq`, `step_count`, payload, `context` jsonb, metadata, cancel info, error |
+| `orders` | reference, external_ref, `channel`, `idempotency_key` + `idempotency_fingerprint` (unique per channel), version pin, status, business_status, current/failed stage, `run_seq`, `step_count`, payload, `context` jsonb, metadata, cancel info, error |
 | `stage_executions` | one row per attempt: `trigger_msg_id` (unique, dedupe), run_seq, attempt, status, outcome, input, resolved_request, raw_response, output, error, timing, `is_compensation` |
 | `approval_tasks` | order/stage/execution, title, instructions, approver_roles[], display jsonb, require_comment, due_at, timeout_action, status, decided_by/at, comment |
 | `order_events` | Append-only audit trail: type, stage_key, message, data, actor |
+| `channels` | Order sources: key, name, `enabled`, `allowed_workflows[]` (empty = any). Seeded: `api` (default), `web` |
+| `idempotency_keys` | `Idempotency-Key` responses of operation endpoints: (scope, key), fingerprint, state, stored status/body, `expires_at` |
+
+`stages` also has `skippable` and `retryable` (both default `true`). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
 Each mock service owns its schema (`mock_rest`, `mock_soap`). The seed creates `mock_lookup` for the Database-stage demo.
 
@@ -141,7 +145,7 @@ Each order carries a JSON context, and stages read from it:
       "error":   ""
     }
   },
-  "meta":  { "order_id", "reference", "external_ref", "workflow_key", "version", "run_seq", "business_status", "metadata", "now" },
+  "meta":  { "order_id", "reference", "external_ref", "channel", "workflow_key", "version", "created_at", "created_by" },
   "vars":  { ... global variables (injected at runtime, never persisted) ... },
   "input": { ... current stage inputs (stage-local) ... },
   "fn":    { "uuid", "now", "date", "unix", "unix_ms" }
@@ -276,10 +280,12 @@ Operators: `eq neq gt gte lt lte contains not_contains starts_with ends_with in 
 
 ### Initiate
 
-1. Resolve the workflow by key and version (latest published by default; drafts need `allow_draft` and admin).
-2. Check idempotency: an existing `idempotency_key` returns the existing order (`200`, `idempotent_replay: true`).
-3. Validate `required_fields` (paths in the payload).
-4. Insert the order (`PENDING`, reference `ORD-YYYYMMDD-XXXXXX`, `run_seq=1`), write the `order.initiated` event, commit, then publish `stage.execute` for the start stage.
+1. Resolve the channel: body `channel`, then the `X-Channel` header, then `DEFAULT_CHANNEL` (or 400 with `CHANNEL_REQUIRED=true`).
+2. Check idempotency, scoped to the channel. An existing `(channel, idempotency_key)` with the same request fingerprint (workflow, version, payload, external_ref) returns the existing order (`200`, `idempotent_replay: true`). A different request returns `422`.
+3. The channel must exist, be enabled and allow the workflow; otherwise `422`.
+4. Resolve the workflow by key and version (latest published by default; drafts need `allow_draft` and admin).
+5. Validate `required_fields` (paths in the payload).
+6. Insert the order (`PENDING`, reference `ORD-YYYYMMDD-XXXXXX`, `run_seq=1`), write the `order.initiated` event, commit, then publish `stage.execute` for the start stage.
 
 ### Handling one `stage.execute` message
 
@@ -292,7 +298,7 @@ tx1  lock order; drop the message if order.run_seq ≠ msg.run_seq or the order 
 tx2  lock order; re-check run_seq; persist execution result; update steps.<key>;
      apply effects (business_status, metadata)
      ├─ completed  → NextStage(outcome) → enqueue next / complete / fail
-     ├─ failed + retryable + attempts left → status stays RUNNING, enqueue the same stage, attempt+1, delayed backoff
+     ├─ failed + retryable error + attempts left + stage.retryable → status stays RUNNING, enqueue the same stage, attempt+1, delayed backoff
      ├─ failed     → route on "failure" (if a transition exists) else order FAILED
      ├─ waiting_approval → create task, order WAITING_APPROVAL, schedule timeout
      └─ waiting (delay)  → order WAITING, schedule stage.resume
@@ -308,10 +314,12 @@ tx2  lock order; re-check run_seq; persist execution result; update steps.<key>;
 
 | Action | Effect |
 |---|---|
-| Retry | `run_seq+1`, optional deep-merge of `payload_overrides` into `order.*`, restart from `stage_key` (default: the failed stage). Earlier step outputs are kept. Use `force` for non-terminal orders. |
+| Retry | `run_seq+1`, optional deep-merge of `payload_overrides` into `order.*`, restart from `stage_key` (default: the failed stage). Earlier step outputs are kept. Use `force` for non-terminal orders. Refused (409) when that stage has `retryable: false`. |
 | Cancel | Status `CANCELLED`, reason and actor recorded, pending approvals cancelled, optional compensation |
-| Skip | Mark the failed/waiting stage `SKIPPED` with a chosen outcome and manual output, then route on |
-| Resume | Re-enqueue the current stage of a stalled RUNNING/WAITING order |
+| Skip | Mark the failed/waiting stage `SKIPPED` with a chosen outcome and manual output, then route on. Refused (409) when the stage has `skippable: false`. |
+| Resume | Re-enqueue the current stage of a stalled RUNNING/WAITING order (a Retry with `force`, so the same `retryable` rule applies) |
+
+All of these accept an `Idempotency-Key` header: a repeat with the same key returns the stored response instead of acting twice ([docs/OPERATIONS.md](docs/OPERATIONS.md#2-idempotency)).
 | Live test | `POST /stages/test`: `resolve` (no side effects), `execute` (real call), or `mock_response`; returns the resolved request, response, outputs, missing variables, trace and next stage. Can save the response as a sample. |
 
 ## 9. Messaging topology & fault tolerance
@@ -339,16 +347,17 @@ Base path `/api/v1`. The full schema is in [`pms-back/api/openapi.yaml`](pms-bac
 
 | Method & path | Roles | Description |
 |---|---|---|
-| `POST /orders/initiate` | operator, api_client | `{workflow_key, version?, payload, external_ref?, idempotency_key?, metadata?}` (or `Idempotency-Key` header) → `202 {order_id, reference, status, tracking_url}` |
-| `GET /orders/:id` | readers | id or reference → `{order, current_stage, history, approvals}` |
+| `POST /orders/initiate` | operator, api_client | `{workflow_key, version?, payload, external_ref?, idempotency_key?, channel?, metadata?}` (or `Idempotency-Key` / `X-Channel` headers) → `202 {order_id, reference, status, channel, tracking_url}`; `422` for a rejected channel or a reused key |
+| `GET /orders/:id` | readers | id or reference → `{order, current_stage, failed_stage, history, approvals}`; the stage refs carry `skippable` / `retryable` |
 | `POST /orders/:id/retry` | operator, api_client | `{stage_key?, payload_overrides?, force?}` |
 | `POST /orders/:id/cancel` | operator, api_client | `{reason, compensate}` |
 | `POST /orders/:id/skip` · `/resume` | operator | manual recovery |
-| `GET /orders` · `/orders/:id/executions` · `/events` | readers | list (filters `status, workflow, q`), execution log, audit trail |
+| `GET /orders` · `/orders/:id/executions` · `/events` | readers | list (filters `status, workflow, channel, q`), execution log, audit trail |
+| `GET /channels` · `POST /channels` · `PUT/DELETE /channels/:key` | readers / workflow_admin | order channels |
 | `GET /approvals` · `POST /approvals/:id/decision` | approver | inbox, `{decision: approve|reject, comment}` |
 | Workflows/versions/stages/test/connections/variables/admin | workflow_admin | design-time API |
 
-Errors use the shape `{"error": "...", "status": 4xx}`. Integrators can track progress by polling `GET /orders/:id` or by subscribing to `pms.events`.
+Errors use the shape `{"error": "...", "status": 4xx}`. Every response carries `X-Request-ID` (send your own to correlate with the server logs). Mutating endpoints honour `Idempotency-Key`. Integrators can track progress by polling `GET /orders/:id` or by subscribing to `pms.events`.
 
 ## 11. Security & RBAC
 
@@ -386,6 +395,11 @@ Other measures: secret variables are write-only through the API and masked in st
 | `DEFAULT_HTTP_TIMEOUT_MS` | 30000 | per-call timeout when the stage has none |
 | `ALLOW_INTERNAL_SQL` | false | reserved flag (plumbed into executor deps, not enforced yet) |
 | `LOG_LEVEL` | info | debug/info/warn/error |
+| `LOG_OUTPUT` / `LOG_FORMAT` | stdout / console | sinks `stdout,stderr,file`; console or json for the terminal sinks |
+| `LOG_FILE` / `LOG_FILE_FORMAT` | logs/pms-server.log / json | file sink, rotated by `LOG_FILE_MAX_SIZE_MB` (100), `_MAX_BACKUPS` (5), `_MAX_AGE_DAYS` (14), `_COMPRESS` |
+| `LOG_HTTP_REQUESTS` | writes | API requests logged at info: all / writes / errors / none |
+| `DEFAULT_CHANNEL` / `CHANNEL_REQUIRED` | api / false | channel for initiate requests without one / reject those instead |
+| `IDEMPOTENCY_TTL_HOURS` | 24 | how long operation responses are replayable for an `Idempotency-Key` |
 
 The UI reads auth settings at runtime from `GET /api/v1/config`, so the same build works with auth on or off. `VITE_PROXY_TARGET` changes the dev proxy target.
 
