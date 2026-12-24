@@ -17,6 +17,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"strings"
 	"sync"
 	"time"
@@ -104,7 +105,7 @@ func (e *Engine) flush(ctx context.Context, ob *outbox) {
 	log := e.logger(ctx)
 	for _, m := range ob.msgs {
 		var err error
-		for i := 0; i < 3; i++ {
+		for i := range 3 {
 			if err = e.Broker.Publish(ctx, m.msg, m.delay); err == nil {
 				break
 			}
@@ -156,9 +157,7 @@ func orderEvent(o *domain.Order, extra map[string]any) map[string]any {
 		"version": o.Version, "status": o.Status, "business_status": o.BusinessStatus, "current_stage": o.CurrentStageKey,
 		"error": o.Error, "timestamp": time.Now().UTC(),
 	}
-	for k, v := range extra {
-		ev[k] = v
-	}
+	maps.Copy(ev, extra)
 	return ev
 }
 
@@ -824,9 +823,7 @@ func (e *Engine) completeWaiting(ctx context.Context, tx pgx.Tx, o *domain.Order
 	rctx := e.runtimeContext(ctx, o)
 	out := map[string]any{}
 	extractCtx := map[string]any{}
-	for k, val := range rctx {
-		extractCtx[k] = val
-	}
+	maps.Copy(extractCtx, rctx)
 	extractCtx["response"] = response
 	for _, m := range stage.Outputs {
 		val, _ := mapping.Extract(response, extractCtx, m.Expression, m.DefaultValue)
