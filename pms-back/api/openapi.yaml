@@ -14,18 +14,41 @@ info:
     When disabled, no header is needed (a dev admin is injected); `X-Dev-User` and `X-Dev-Roles`
     headers can be used to simulate other users.
 
-    **Channels**: orders record where they came from. Send `channel` in the initiate body or an
-    `X-Channel` header; without one `DEFAULT_CHANNEL` (`api`) is used (or 400 with `CHANNEL_REQUIRED=true`).
-    Unknown, disabled or not-allowed channels get **422**. Manage them under `/channels`.
+    ### Channels
+    Every order records the channel it came from (`web`, `mobile`, `partner`, ...).
+    The channel is resolved in this order:
+    1. the `channel` field of the initiate body;
+    2. the `X-Channel` request header;
+    3. the server's `DEFAULT_CHANNEL` (`api`), unless `CHANNEL_REQUIRED=true`, in which case the request is **400**.
 
-    **Idempotency**: every POST/PUT/PATCH/DELETE accepts an `Idempotency-Key` header. The first response
-    is stored per caller for `IDEMPOTENCY_TTL_HOURS` (24h) and replayed for repeats with the header
-    `Idempotent-Replayed: true`; the same key with a different request is **422**, a repeat while the
-    first request is still running is **409** with `Retry-After`. 5xx/401/403 answers are not stored.
-    `/orders/initiate` keeps its key on the order itself (durable, scoped per channel).
+    The channel must exist, be `enabled` and allow the workflow (`allowed_workflows` empty or `*` = all),
+    otherwise the request is **422**. Channels are managed under `/channels` (workflow_admin) and the value is
+    visible on orders (`channel`, `?channel=` filter), in `/stats` (`by_channel`), in order events and to
+    workflow templates as `{{meta.channel}}`.
 
-    **Tracing**: every response carries `X-Request-ID` (send your own to correlate); it appears in the
-    server logs next to `order_id` / `reference`.
+    ### Idempotency
+    | Endpoint | Where the key goes | Scope | Lifetime |
+    |---|---|---|---|
+    | `POST /orders/initiate` | `Idempotency-Key` header or `idempotency_key` body field | channel | forever (stored on the order) |
+    | every other POST/PUT/PATCH/DELETE | `Idempotency-Key` header (max 255 chars) | caller (token subject) | `IDEMPOTENCY_TTL_HOURS` (default 24h) |
+
+    * **Same key, same request:** the original answer is returned and nothing runs again. Initiate returns
+      **200** with `idempotent_replay: true`. Other endpoints replay the stored status and body with the
+      header `Idempotent-Replayed: true`.
+    * **Same key, different request:** **422**. For initiate, "same" compares workflow, version, payload
+      and external_ref; `metadata` is ignored. Elsewhere, method, path and body are compared.
+    * **Same key while the first request is still running:** **409** with `Retry-After: 1`. A request
+      that crashed frees its key after 2 minutes.
+    * **Not stored:** 5xx, 401 and 403 answers, so the request can be retried with the same key.
+      Every other status, including 4xx business errors, is stored and replayed.
+    * **No key:** the request is processed normally, with no protection against duplicates.
+
+    ### Tracing
+    Every response carries `X-Request-ID`; send your own to correlate. The same id is in the server
+    logs next to `order_id`, `reference` and `channel`.
+
+    ### Errors
+    Errors are JSON `{"error": "...", "status": <code>}` (schema `Error`).
 servers:
   - url: /api/v1
 security:
@@ -37,6 +60,8 @@ tags:
   - name: Workflows
   - name: Versions
   - name: Testing
+  - name: Channels
+    description: Order channels and which workflows each may initiate
   - name: Integration settings
   - name: System
 
@@ -71,8 +96,13 @@ paths:
   /stats:
     get:
       tags: [System]
-      summary: Dashboard counters
-      responses: { '200': { description: OK } }
+      summary: Dashboard counters (by status, by channel)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Stats' }
 
   # ------------------------------------------------------------------ orders
   /orders/initiate:
@@ -83,21 +113,29 @@ paths:
         Creates an order on the latest published version of `workflow_key` (or an explicit `version`) and
         queues its start stage.
 
-        * **Channel**: body `channel` or header `X-Channel` (default `DEFAULT_CHANNEL`). The channel must
-          exist, be enabled and allow the workflow, otherwise 422.
-        * **Idempotency**: `Idempotency-Key` header or `idempotency_key` body field, scoped per channel.
-          A repeated key with the same request (workflow, version, payload, external_ref — metadata is
-          ignored) returns the existing order with HTTP 200 and `idempotent_replay: true`; the same key
-          with a different request is 422.
+        * **Channel**: body `channel`, else header `X-Channel`, else `DEFAULT_CHANNEL`. The body field wins
+          when both are sent. The channel must exist, be enabled and allow the workflow, otherwise 422.
+          With `CHANNEL_REQUIRED=true` a request without a channel is 400.
+        * **Idempotency**: `Idempotency-Key` header or `idempotency_key` body field (the body field wins).
+          The key is stored on the order and is unique per channel, so `mobile` and `partner` may use
+          the same key independently. It does not expire.
+          * The same key with the same request (workflow_key, version, payload, external_ref; `metadata`
+            is ignored) returns the existing order with **200** and `idempotent_replay: true`. No new
+            order is created, even if the channel has been disabled since.
+          * The same key with a different request is **422**.
+          * The generic `Idempotent-Replayed` header is **not** used here; check `idempotent_replay`.
 
-        Roles: `operator`, `api_client`.
+        Roles: `operator`, `api_client` (`allow_draft` needs `workflow_admin`).
       parameters:
         - in: header
           name: Idempotency-Key
-          schema: { type: string }
+          description: Client-chosen key that makes the call safe to repeat. Scoped per channel and kept with the order.
+          schema: { type: string, example: ERP-778812-create }
         - in: header
           name: X-Channel
+          description: Channel key, used when the body has no `channel` field.
           schema: { type: string, example: mobile }
+        - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: true
         content:
@@ -115,14 +153,49 @@ paths:
                 shipping: { address: 1 Main St, city: Springfield, country: US }
       responses:
         '202':
-          description: Accepted (queued)
+          description: Accepted. The order was created and its start stage queued.
+          headers: { X-Request-ID: { $ref: '#/components/headers/X-Request-ID' } }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/InitiateResponse' }
-        '200': { description: Existing order returned for a repeated idempotency key }
-        '400': { $ref: '#/components/responses/Error' }
-        '404': { description: Workflow or runnable version not found }
-        '422': { description: 'Unknown / disabled / not allowed channel, or idempotency key reused with a different request' }
+              example:
+                order_id: 6f1c2a9e-3b7d-4f4e-9a51-2d0c8e7b1a42
+                reference: ORD-20261221-8WA6TL
+                status: PENDING
+                workflow_key: order_fulfillment
+                version: 3
+                current_stage: validate_order
+                idempotent_replay: false
+                channel: mobile
+                tracking_url: /api/v1/orders/6f1c2a9e-3b7d-4f4e-9a51-2d0c8e7b1a42
+        '200':
+          description: |
+            Idempotent replay. The key was already used by this channel with the same request, so the
+            existing order is returned (`idempotent_replay: true`) and nothing new is queued. `status` is
+            the order's current status.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InitiateResponse' }
+        '400':
+          description: |
+            Invalid request: invalid JSON, missing `workflow_key`, missing required payload field, or no
+            channel while `CHANNEL_REQUIRED=true`.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: 'invalid request: channel is required (body field "channel" or X-Channel header)', status: 400 }
+        '403': { description: '`allow_draft` used without workflow_admin, or the caller lacks operator/api_client', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: Workflow not found or it has no runnable (published) version, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '422':
+          description: The channel is unknown, disabled or not allowed for this workflow, or the idempotency key was already used with a different request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              examples:
+                unknown_channel: { value: { error: 'unprocessable: unknown channel "kiosk" (configure it under Settings → Channels)', status: 422 } }
+                disabled_channel: { value: { error: 'unprocessable: channel "legacy_pos" is disabled', status: 422 } }
+                workflow_not_allowed: { value: { error: 'unprocessable: channel "batch" may not initiate workflow "order_fulfillment" (allowed: inventory_restock)', status: 422 } }
+                key_reused: { value: { error: 'unprocessable: idempotency_key "ERP-778812-create" was already used for a different request (order ORD-20261221-8WA6TL); use a new key', status: 422 } }
   /orders:
     get:
       tags: [Orders]
@@ -167,7 +240,7 @@ paths:
         `payload_overrides` is deep-merged into the order payload (`order.*`). Queued messages from the
         previous run are discarded. RUNNING/WAITING orders require `force: true`.
         Refused (409) when the restart stage is configured `retryable: false`.
-      parameters: [{ $ref: '#/components/parameters/OrderId' }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/OrderId' }]
       requestBody:
         content:
           application/json:
@@ -179,8 +252,9 @@ paths:
                 force: { type: boolean }
             example: { stage_key: credit_check, payload_overrides: { customer: { id: CUST-004 } } }
       responses:
-        '202': { description: Retry queued }
-        '409': { description: Order state does not allow retry, or the stage is not retryable }
+        '202': { description: Retry queued (run_seq + 1), headers: { Idempotent-Replayed: { $ref: '#/components/headers/Idempotent-Replayed' } } }
+        '409': { description: 'Order state does not allow retry, the stage is configured `retryable: false`, or the same Idempotency-Key is still being processed' }
+        '422': { $ref: '#/components/responses/IdempotencyKeyReused' }
   /orders/{orderId}/cancel:
     post:
       tags: [Orders]
@@ -188,7 +262,7 @@ paths:
       description: |
         Marks the order CANCELLED, invalidates pending broker messages, cancels open approval tasks and
         records reason/actor. With `compensate: true` the workflow's compensation stage chain runs.
-      parameters: [{ $ref: '#/components/parameters/OrderId' }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/OrderId' }]
       requestBody:
         content:
           application/json:
@@ -199,14 +273,15 @@ paths:
                 compensate: { type: boolean }
             example: { reason: customer request, compensate: true }
       responses:
-        '200': { description: Cancelled }
-        '409': { description: Already terminal }
+        '200': { description: Cancelled, headers: { Idempotent-Replayed: { $ref: '#/components/headers/Idempotent-Replayed' } } }
+        '409': { description: 'Already terminal, or the same Idempotency-Key is still being processed' }
+        '422': { $ref: '#/components/responses/IdempotencyKeyReused' }
   /orders/{orderId}/skip:
     post:
       tags: [Orders]
       summary: Skip a failed/waiting stage and continue with a chosen outcome
       description: "Refused (409) when the stage is configured `skippable: false`."
-      parameters: [{ $ref: '#/components/parameters/OrderId' }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/OrderId' }]
       requestBody:
         content:
           application/json:
@@ -218,15 +293,19 @@ paths:
                 output: { type: object, description: manual value for steps.<stage>.output }
                 reason: { type: string }
       responses:
-        '200': { description: OK }
-        '409': { description: Order state does not allow skip, or the stage is not skippable }
+        '200': { description: 'Skipped (execution recorded as SKIPPED, event `stage.skipped`)', headers: { Idempotent-Replayed: { $ref: '#/components/headers/Idempotent-Replayed' } } }
+        '409': { description: 'Order state does not allow skip, the stage is configured `skippable: false`, or the same Idempotency-Key is still being processed' }
+        '422': { $ref: '#/components/responses/IdempotencyKeyReused' }
   /orders/{orderId}/resume:
     post:
       tags: [Orders]
       summary: Re-queue the current stage of a stalled order
       description: "Refused (409) when the current stage is configured `retryable: false`."
-      parameters: [{ $ref: '#/components/parameters/OrderId' }]
-      responses: { '200': { description: OK }, '409': { description: Not stalled, or stage not retryable } }
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { $ref: '#/components/parameters/OrderId' }]
+      responses:
+        '200': { description: Re-queued, headers: { Idempotent-Replayed: { $ref: '#/components/headers/Idempotent-Replayed' } } }
+        '409': { description: 'Not stalled, the current stage is configured `retryable: false`, or the same Idempotency-Key is still being processed' }
+        '422': { $ref: '#/components/responses/IdempotencyKeyReused' }
   /orders/{orderId}/executions:
     get:
       tags: [Orders]
@@ -264,7 +343,7 @@ paths:
     post:
       tags: [Approvals]
       summary: Approve or reject (role from the task's approver_roles)
-      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: id, required: true, schema: { type: string } }]
       requestBody:
         required: true
         content:
@@ -276,14 +355,16 @@ paths:
                 decision: { type: string, enum: [approve, reject] }
                 comment: { type: string }
       responses:
-        '200': { description: Decided; the order continues }
+        '200': { description: Decided; the order continues, headers: { Idempotent-Replayed: { $ref: '#/components/headers/Idempotent-Replayed' } } }
         '403': { description: Caller lacks an approver role }
-        '409': { description: Task no longer pending }
+        '409': { description: Task no longer pending, or the same Idempotency-Key is still being processed }
+        '422': { $ref: '#/components/responses/IdempotencyKeyReused' }
 
   # --------------------------------------------------------------- workflows
   /workflows:
     get: { tags: [Workflows], summary: List workflows, responses: { '200': { description: OK } } }
     post:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       tags: [Workflows]
       summary: Create a workflow (creates an empty draft v1)
       requestBody:
@@ -296,18 +377,20 @@ paths:
       responses: { '201': { description: Created } }
   /workflows/import:
     post:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       tags: [Workflows]
       summary: Import an exported definition as a new draft
       responses: { '201': { description: Created } }
   /workflows/{id}:
     parameters: [{ in: path, name: id, required: true, schema: { type: string }, description: id or key }]
     get: { tags: [Workflows], responses: { '200': { description: OK } } }
-    put: { tags: [Workflows], summary: Update name/description/tags, responses: { '200': { description: OK } } }
-    delete: { tags: [Workflows], summary: Delete (only when no orders exist), responses: { '204': { description: Deleted } } }
+    put: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Workflows], summary: Update name/description/tags, responses: { '200': { description: OK } } }
+    delete: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Workflows], summary: Delete (only when no orders exist), responses: { '204': { description: Deleted } } }
   /workflows/{id}/versions:
     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
     get: { tags: [Versions], summary: List versions, responses: { '200': { description: OK } } }
     post:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       tags: [Versions]
       summary: Create a draft (optionally cloned from from_version_id)
       requestBody:
@@ -321,27 +404,28 @@ paths:
       responses:
         '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/WorkflowVersion' } } } }
     put:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       tags: [Versions]
       summary: Replace the graph of a draft (stages, transitions, mappings, settings)
       requestBody:
         content: { application/json: { schema: { $ref: '#/components/schemas/WorkflowVersion' } } }
       responses: { '200': { description: Saved; returns validation issues }, '409': { description: Not a draft } }
-    delete: { tags: [Versions], summary: Delete an unused draft, responses: { '204': { description: Deleted } } }
+    delete: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Versions], summary: Delete an unused draft, responses: { '204': { description: Deleted } } }
   /versions/{versionId}/validate:
     post:
       tags: [Versions]
-      parameters: [{ in: path, name: versionId, required: true, schema: { type: string } }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: versionId, required: true, schema: { type: string } }]
       responses: { '200': { description: Issues list } }
   /versions/{versionId}/publish:
     post:
       tags: [Versions]
       summary: Publish a draft (immutable afterwards; new orders use it)
-      parameters: [{ in: path, name: versionId, required: true, schema: { type: string } }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: versionId, required: true, schema: { type: string } }]
       responses: { '200': { description: Published }, '422': { description: Validation errors } }
   /versions/{versionId}/archive:
     post:
       tags: [Versions]
-      parameters: [{ in: path, name: versionId, required: true, schema: { type: string } }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: versionId, required: true, schema: { type: string } }]
       responses: { '200': { description: Archived } }
   /versions/{versionId}/export:
     get:
@@ -352,6 +436,7 @@ paths:
 
   /stages/test:
     post:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       tags: [Testing]
       summary: Live test / preview a stage
       description: |
@@ -375,61 +460,118 @@ paths:
   # ------------------------------------------------------ integration settings
   /connections:
     get: { tags: [Integration settings], summary: List DB connections (DSN masked), responses: { '200': { description: OK } } }
-    post: { tags: [Integration settings], summary: Create connection, responses: { '200': { description: OK } } }
+    post: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Integration settings], summary: Create connection, responses: { '200': { description: OK } } }
   /connections/{id}:
     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
-    put: { tags: [Integration settings], responses: { '200': { description: OK } } }
-    delete: { tags: [Integration settings], responses: { '204': { description: Deleted } } }
+    put: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Integration settings], responses: { '200': { description: OK } } }
+    delete: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Integration settings], responses: { '204': { description: Deleted } } }
   /connections/{id}/test:
     post:
       tags: [Integration settings]
-      parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: id, required: true, schema: { type: string } }]
       responses: { '200': { description: '{ok, error}' } }
   /channels:
     get:
-      tags: [Integration settings]
-      summary: Order channels (plus default_channel, channel_required)
+      tags: [Channels]
+      summary: List order channels
+      description: All channels (enabled and disabled), plus the server's channel settings. Any reader role.
       responses:
         '200':
           description: OK
           content:
             application/json:
-              schema:
-                type: object
-                properties:
-                  items: { type: array, items: { $ref: '#/components/schemas/Channel' } }
-                  default_channel: { type: string }
-                  channel_required: { type: boolean }
+              schema: { $ref: '#/components/schemas/ChannelList' }
+              example:
+                default_channel: api
+                channel_required: false
+                items:
+                  - { id: 0d6c3e1a-5a8f-4f60-9b3e-1f0e6c2d9a11, key: api, name: API, description: Direct API callers, enabled: true, allowed_workflows: [], created_at: '2026-12-20T09:00:00Z', updated_at: '2026-12-20T09:00:00Z' }
+                  - { id: 7b2f9d40-1c3e-4a8b-8e2d-6a5f4c3b2a10, key: partner, name: Partner integration, description: '', enabled: true, allowed_workflows: [order_fulfillment, credit_limit_review], created_at: '2026-12-20T09:00:00Z', updated_at: '2026-12-21T14:12:00Z' }
+                  - { id: 9e8d7c6b-5a4f-4e3d-2c1b-0a9f8e7d6c5b, key: legacy_pos, name: Legacy POS, description: '', enabled: false, allowed_workflows: [], created_at: '2026-12-20T09:00:00Z', updated_at: '2026-12-20T09:00:00Z' }
     post:
-      tags: [Integration settings]
-      summary: Create a channel (workflow_admin)
+      tags: [Channels]
+      summary: Create a channel
+      description: |
+        workflow_admin only. `key` is lower-cased and trimmed. Missing `name` defaults to the key,
+        missing `enabled` to `true`. Empty `allowed_workflows` (or `["*"]`) allows every workflow.
+        Takes effect immediately for new orders; no restart needed.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       requestBody:
+        required: true
         content:
           application/json:
-            schema: { $ref: '#/components/schemas/Channel' }
-            example: { key: mobile, name: Mobile app, enabled: true, allowed_workflows: [order_fulfillment] }
-      responses: { '201': { description: Created }, '409': { description: Exists } }
+            schema: { $ref: '#/components/schemas/ChannelInput' }
+            example: { key: mobile, name: Mobile app, description: iOS / Android app, enabled: true, allowed_workflows: [order_fulfillment] }
+      responses:
+        '201':
+          description: Created
+          content: { application/json: { schema: { $ref: '#/components/schemas/Channel' } } }
+        '400': { description: 'Invalid JSON or key (must match `^[a-z][a-z0-9_-]{0,62}$`)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: Caller is not workflow_admin }
+        '409': { description: 'A channel with this key already exists (use PUT /channels/{key})', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /channels/{key}:
-    parameters: [{ in: path, name: key, required: true, schema: { type: string } }]
-    get: { tags: [Integration settings], responses: { '200': { description: OK }, '404': { description: Not found } } }
-    put: { tags: [Integration settings], summary: Update (enable/disable, allowed workflows), responses: { '200': { description: OK } } }
-    delete: { tags: [Integration settings], summary: Delete (not the default channel), responses: { '204': { description: Deleted } } }
+    parameters:
+      - { in: path, name: key, required: true, schema: { type: string, example: partner }, description: channel key }
+    get:
+      tags: [Channels]
+      summary: Get one channel
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { $ref: '#/components/schemas/Channel' } } }
+        '404': { description: Not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    put:
+      tags: [Channels]
+      summary: Replace a channel (enable/disable, rename, allowed workflows)
+      description: |
+        workflow_admin only. This is a **full replacement**: omitted fields return to their defaults
+        (`enabled: true`, `name` = key, empty `description`, empty `allowed_workflows` = all workflows),
+        so send the whole object, e.g. the one from GET. `key` may be omitted; if sent it must equal the
+        path key (keys are immutable; create a new channel instead). Existing orders keep their channel.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChannelInput' }
+            example: { name: Partner integration, enabled: false, allowed_workflows: [order_fulfillment, credit_limit_review] }
+      responses:
+        '200':
+          description: Saved
+          content: { application/json: { schema: { $ref: '#/components/schemas/Channel' } } }
+        '400': { description: Invalid JSON, or body key differs from the path key, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: Caller is not workflow_admin }
+        '404': { description: Not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+    delete:
+      tags: [Channels]
+      summary: Delete a channel
+      description: |
+        workflow_admin only. Existing orders keep their channel value (history is not rewritten); new
+        orders from it get 422. The default channel (`DEFAULT_CHANNEL`) cannot be deleted; disable it
+        instead. Prefer disabling over deleting if the channel may come back.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      responses:
+        '204': { description: Deleted }
+        '403': { description: Caller is not workflow_admin }
+        '404': { description: Not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: It is the default channel, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /variables:
     get: { tags: [Integration settings], summary: Global variables (secret values hidden), responses: { '200': { description: OK } } }
-    post: { tags: [Integration settings], summary: Create / upsert variable, responses: { '200': { description: OK } } }
+    post: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Integration settings], summary: Create / upsert variable, responses: { '200': { description: OK } } }
   /variables/{id}:
     parameters: [{ in: path, name: id, required: true, schema: { type: string } }]
-    put: { tags: [Integration settings], responses: { '200': { description: OK } } }
-    delete: { tags: [Integration settings], responses: { '204': { description: Deleted } } }
+    put: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Integration settings], responses: { '200': { description: OK } } }
+    delete: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Integration settings], responses: { '204': { description: Deleted } } }
 
   /admin/broker:
     get: { tags: [System], summary: Queue depths & consumers, responses: { '200': { description: OK } } }
   /admin/dlq:
     get: { tags: [System], summary: Peek dead-lettered messages, responses: { '200': { description: OK } } }
   /admin/dlq/replay:
-    post: { tags: [System], summary: Move dead-lettered messages back to the work queue, responses: { '200': { description: OK } } }
+    post: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [System], summary: Move dead-lettered messages back to the work queue, responses: { '200': { description: OK } } }
   /admin/seed:
     post:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       tags: [System]
       summary: Install demo data (variables, mock_lookup connection and schema, demo workflows)
       description: Idempotent; only missing items are created, so UI edits survive. Requires workflow_admin. Demo orders are created by the fixtures CLI through /orders/initiate.
@@ -450,25 +592,100 @@ components:
       required: true
       schema: { type: string }
       description: Order UUID or reference (ORD-YYYYMMDD-XXXXXX)
+    IdempotencyKey:
+      in: header
+      name: Idempotency-Key
+      required: false
+      description: |
+        Optional. Makes the call safe to repeat (network retries, double clicks). Scoped to the caller and
+        kept for `IDEMPOTENCY_TTL_HOURS` (default 24h). A repeat with the same method, path and body
+        replays the first answer with `Idempotent-Replayed: true` and does not run the action again.
+        * Same key, different request: **422**.
+        * Repeat while the first is still running: **409** with `Retry-After`.
+        * 5xx, 401 and 403 answers are not stored, so retry with the same key.
+      schema: { type: string, maxLength: 255, example: 5b0e8c1e-retry-ORD-20261221-8WA6TL }
+    RequestId:
+      in: header
+      name: X-Request-ID
+      required: false
+      description: Optional correlation id. One is generated if absent; it is echoed in the response and written to every log line of the request.
+      schema: { type: string }
+  headers:
+    X-Request-ID:
+      description: Request correlation id (yours, or a generated one).
+      schema: { type: string }
+    Idempotent-Replayed:
+      description: '`true` when this response is a stored replay for a repeated `Idempotency-Key`; the action did not run again.'
+      schema: { type: string, enum: ['true'] }
+    Retry-After:
+      description: Seconds to wait before repeating a request whose key is still being processed.
+      schema: { type: integer, example: 1 }
   responses:
     Error:
       description: Error
       content:
         application/json:
-          schema: { type: object, properties: { error: { type: string }, status: { type: integer } } }
+          schema: { $ref: '#/components/schemas/Error' }
+    IdempotencyInProgress:
+      description: A request with this `Idempotency-Key` is still being processed. Wait `Retry-After` seconds and repeat.
+      headers: { Retry-After: { $ref: '#/components/headers/Retry-After' } }
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: a request with this Idempotency-Key is still being processed, status: 409 }
+    IdempotencyKeyReused:
+      description: The `Idempotency-Key` was already used for a different request (method, path or body differs). Use a new key.
+      content:
+        application/json:
+          schema: { $ref: '#/components/schemas/Error' }
+          example: { error: 'Idempotency-Key "k-123" was already used for a different request (POST /api/v1/orders/6f1c.../cancel); use a new key', status: 422 }
   schemas:
     OrderStatus:
       type: string
       enum: [PENDING, RUNNING, WAITING_APPROVAL, WAITING, COMPLETED, FAILED, CANCELLED]
+    Error:
+      type: object
+      properties:
+        error: { type: string, description: human readable reason }
+        status: { type: integer, description: HTTP status, repeated }
+    Stats:
+      type: object
+      properties:
+        by_status: { type: object, additionalProperties: { type: integer }, example: { COMPLETED: 42, FAILED: 3, RUNNING: 1 } }
+        by_channel: { type: object, additionalProperties: { type: integer }, example: { api: 30, web: 10, mobile: 6 } }
+        pending_approvals: { type: integer }
+        workflows: { type: integer }
+        last_24h: { type: integer, description: orders created in the last 24 hours }
+    ChannelInput:
+      type: object
+      description: Body of POST /channels and PUT /channels/{key}.
+      properties:
+        key: { type: string, pattern: '^[a-z][a-z0-9_-]{0,62}$', description: 'required on POST; on PUT optional and must equal the path key' }
+        name: { type: string, description: defaults to the key }
+        description: { type: string }
+        enabled: { type: boolean, default: true, description: disabled channels get 422 on initiate }
+        allowed_workflows:
+          type: array
+          items: { type: string }
+          description: 'workflow keys this channel may initiate; empty or containing `*` = any workflow'
+          example: [order_fulfillment]
     Channel:
       type: object
-      required: [key]
       properties:
-        key: { type: string, pattern: '^[a-z][a-z0-9_-]*$' }
+        id: { type: string, format: uuid, readOnly: true }
+        key: { type: string, pattern: '^[a-z][a-z0-9_-]{0,62}$' }
         name: { type: string }
         description: { type: string }
-        enabled: { type: boolean, default: true }
+        enabled: { type: boolean }
         allowed_workflows: { type: array, items: { type: string }, description: 'empty = any workflow' }
+        created_at: { type: string, format: date-time, readOnly: true }
+        updated_at: { type: string, format: date-time, readOnly: true }
+    ChannelList:
+      type: object
+      properties:
+        items: { type: array, items: { $ref: '#/components/schemas/Channel' } }
+        default_channel: { type: string, description: 'DEFAULT_CHANNEL: used when an initiate request names no channel', example: api }
+        channel_required: { type: boolean, description: 'CHANNEL_REQUIRED: when true a missing channel is 400 instead of using the default' }
     StageRef:
       type: object
       properties: { key: { type: string }, name: { type: string }, type: { type: string }, skippable: { type: boolean }, retryable: { type: boolean } }
@@ -477,12 +694,12 @@ components:
       required: [workflow_key]
       properties:
         workflow_key: { type: string }
-        channel: { type: string, description: 'web, mobile, partner... (default DEFAULT_CHANNEL); X-Channel header also accepted' }
+        channel: { type: string, example: mobile, description: 'channel key (web, mobile, partner, ...). Falls back to the X-Channel header, then DEFAULT_CHANNEL. Case-insensitive.' }
         version: { type: integer, description: omit for latest published }
         payload: { type: object, description: arbitrary JSON, available as order.* }
         external_ref: { type: string }
-        idempotency_key: { type: string }
-        metadata: { type: object }
+        idempotency_key: { type: string, description: 'alternative to the Idempotency-Key header (this field wins); unique per channel, never expires' }
+        metadata: { type: object, description: free-form; not part of the idempotency comparison }
         allow_draft: { type: boolean, description: admins only — run a draft version }
     InitiateResponse:
       type: object
@@ -493,8 +710,8 @@ components:
         workflow_key: { type: string }
         version: { type: integer }
         current_stage: { type: string }
-        idempotent_replay: { type: boolean }
-        channel: { type: string }
+        idempotent_replay: { type: boolean, description: 'true = an existing order was returned for a repeated idempotency key (HTTP 200)' }
+        channel: { type: string, description: the resolved channel key }
         tracking_url: { type: string }
     Order:
       type: object
@@ -502,7 +719,8 @@ components:
         id: { type: string }
         reference: { type: string }
         external_ref: { type: string }
-        channel: { type: string }
+        channel: { type: string, description: channel the order was initiated from }
+        idempotency_key: { type: string, description: key sent on initiate, if any }
         workflow_key: { type: string }
         version: { type: integer }
         status: { $ref: '#/components/schemas/OrderStatus' }
@@ -510,7 +728,7 @@ components:
         current_stage_key: { type: string }
         failed_stage_key: { type: string }
         payload: { type: object }
-        context: { type: object, description: '{order, steps.<key>.{status,outcome,request,response,output,error}, meta}' }
+        context: { type: object, description: '{order, steps.<key>.{status,outcome,request,response,output,error}, meta: {order_id, reference, external_ref, channel, workflow_key, version, created_at, created_by}}' }
         metadata: { type: object }
         run_seq: { type: integer }
         error: { type: string }
