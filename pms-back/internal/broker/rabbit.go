@@ -44,7 +44,7 @@ func NewRabbit(ctx context.Context, url, prefix string, log *zap.Logger) (*Rabbi
 	}
 	r := &Rabbit{url: url, prefix: prefix, log: log.Named("broker")}
 	var err error
-	for i := 0; i < 30; i++ {
+	for i := range 30 {
 		if err = r.connect(); err == nil {
 			return r, nil
 		}

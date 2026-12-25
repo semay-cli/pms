@@ -29,7 +29,7 @@ type Broker interface {
 	Publish(ctx context.Context, msg *domain.EngineMessage, delay time.Duration) error
 	// PublishEvent emits an order/stage lifecycle event for external systems.
 	PublishEvent(ctx context.Context, routingKey string, payload any) error
-	// Consume blocks, dispatching messages to handler until ctx is cancelled.
+	// Consume blocks, dispatching messages to handler until ctx is canceled.
 	Consume(ctx context.Context, handler Handler, concurrency int) error
 	// Stats returns queue depths for the admin UI.
 	Stats(ctx context.Context) (map[string]any, error)

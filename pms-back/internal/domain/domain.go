@@ -6,6 +6,7 @@ package domain
 
 import (
 	"encoding/json"
+	"slices"
 	"time"
 )
 
@@ -410,10 +411,8 @@ func (p *Principal) HasRole(roles ...string) bool {
 		if have == RoleAdmin {
 			return true
 		}
-		for _, want := range roles {
-			if have == want {
-				return true
-			}
+		if slices.Contains(roles, have) {
+			return true
 		}
 	}
 	return false

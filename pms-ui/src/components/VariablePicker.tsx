@@ -178,6 +178,54 @@ export function KVEditor({ rows, onChange, keyPlaceholder = 'key', valuePlacehol
   )
 }
 
+/**
+ * Default value text <-> JSON value. Valid JSON becomes that value (0, true,
+ * null, {"a":1}, "quoted"); anything else is a plain string (n/a). Strings are
+ * shown unquoted unless they would read back as something else ("123", "").
+ * parseDefault(formatDefault(v)) always gives v back.
+ */
+function parseDefault(text: string): unknown {
+  if (!text.trim()) return undefined
+  try { return JSON.parse(text) } catch { return text }
+}
+
+function formatDefault(v: unknown): string {
+  if (v === undefined) return ''
+  if (typeof v === 'string') {
+    if (v.trim() === '') return JSON.stringify(v)
+    try { JSON.parse(v); return JSON.stringify(v) } catch { return v }
+  }
+  return JSON.stringify(v)
+}
+
+const sameValue = (a: unknown, b: unknown) => a === b || JSON.stringify(a) === JSON.stringify(b)
+
+/**
+ * Keeps the text exactly as typed while editing (no re-formatting per
+ * keystroke) and reports the parsed value. Re-syncs only when the value is
+ * changed from outside (another stage selected, undo, reload).
+ */
+function DefaultValueInput({ value, onChange, disabled }: { value: unknown; onChange: (v: unknown) => void; disabled?: boolean }) {
+  const [text, setText] = useState(() => formatDefault(value))
+  useEffect(() => {
+    if (!sameValue(parseDefault(text), value)) setText(formatDefault(value))
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [value])
+  const parsed = parseDefault(text)
+  const kind = parsed === undefined ? '' : parsed === null ? 'null' : Array.isArray(parsed) ? 'array' : typeof parsed
+  return (
+    <Input
+      value={text}
+      disabled={disabled}
+      placeholder="e.g. 0 or n/a"
+      title={kind ? `Default (${kind}). Valid JSON is used as JSON; anything else as text. Quote it ("123") to force text.` : 'No default'}
+      onChange={(e) => { setText(e.target.value); onChange(parseDefault(e.target.value)) }}
+      className="h-8 font-mono text-xs"
+      spellCheck={false}
+    />
+  )
+}
+
 /** Name <- expression list (input mappings / output extractors). */
 export function MappingList({ rows, onChange, disabled, nameLabel, exprLabel, exprPlaceholder, exprMode = 'template', withDefault, extraAction }: {
   rows: Mapping[]
@@ -211,18 +259,7 @@ export function MappingList({ rows, onChange, disabled, nameLabel, exprLabel, ex
             {extraAction?.(i)}
           </div>
           {withDefault && (
-            <Input
-              value={r.default_value === undefined ? '' : JSON.stringify(r.default_value)}
-              disabled={disabled}
-              placeholder='e.g. 0 or "n/a"'
-              onChange={(e) => {
-                const t = e.target.value
-                let dv: unknown = undefined
-                if (t.trim()) { try { dv = JSON.parse(t) } catch { dv = t } }
-                set(i, { default_value: dv })
-              }}
-              className="h-8 font-mono text-xs"
-            />
+            <DefaultValueInput value={r.default_value} disabled={disabled} onChange={(dv) => set(i, { default_value: dv })} />
           )}
           {!disabled && (
             <button type="button" onClick={() => onChange(rows.filter((_, j) => j !== i))} className="mt-1 rounded p-1 text-slate-400 hover:bg-rose-50 hover:text-rose-600"><Trash2 className="h-3.5 w-3.5" /></button>
