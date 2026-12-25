@@ -54,6 +54,8 @@ export interface PublicConfig {
   roles: string[]
   /** roles that may use this UI when Keycloak is enabled */
   ui_allowed_roles?: string[]
+  /** form = in-app sign-in page (default); redirect = Keycloak's login page */
+  login_mode?: 'form' | 'redirect'
 }
 
 export const api = {

@@ -9,7 +9,9 @@
 #                             (safe to repeat: existing data is never duplicated)
 #
 # RabbitMQ: uses RABBITMQ_URL from .env; set BROKER=memory in .env to run without it.
-# Keycloak (only if KEYCLOAK_ENABLED=true): docker compose --profile auth up -d keycloak
+# Keycloak: when KEYCLOAK_ENABLED=true and KEYCLOAK_URL is local, the Keycloak container is started
+#   automatically (docker compose --profile auth up -d keycloak) and stopped again on exit if this
+#   run started it. KEEP_KEYCLOAK=true ./scripts/dev.sh leaves it running.
 set -euo pipefail
 SEED=false
 for a in "$@"; do
@@ -31,9 +33,49 @@ echo "▶ building Go binaries"
 (cd pms-back && go build -trimpath -ldflags="-s -w" -o "$ROOT/.dev/bin/pms-server" ./cmd/server && go build -o "$ROOT/.dev/bin/fixtures" ./cmd/fixtures)
 [ -d pms-ui/node_modules ] || (cd pms-ui && npm install)
 
+# ---- Keycloak: started automatically when KEYCLOAK_ENABLED=true -------------
+KC_ON="$(envget KEYCLOAK_ENABLED)"
+KC_STARTED=false
+if [ "$KC_ON" = "true" ]; then
+  KC_URL="$(envget KEYCLOAK_URL)"; KC_URL="${KC_URL:-http://localhost:8180}"; KC_URL="${KC_URL%/}"
+  KC_REALM="$(envget KEYCLOAK_REALM)"; KC_REALM="${KC_REALM:-pms}"
+  kc_up() { curl -sf -m 3 "$KC_URL/realms/$KC_REALM/.well-known/openid-configuration" >/dev/null; }
+  if kc_up; then
+    echo "▶ keycloak already running at $KC_URL"
+  elif [[ "$KC_URL" =~ ^https?://(localhost|127\.0\.0\.1)(:|/|$) ]] && command -v docker >/dev/null && docker compose version >/dev/null 2>&1; then
+    echo "▶ starting keycloak (docker compose --profile auth up -d keycloak)"
+    if docker compose --profile auth up -d keycloak >"$LOGS/keycloak-start.log" 2>&1; then
+      KC_STARTED=true
+      for i in $(seq 1 90); do kc_up && break; sleep 2; done
+      if kc_up; then echo "  keycloak ready at $KC_URL"; else echo "⚠ keycloak did not become ready; see: docker compose logs keycloak"; fi
+    else
+      echo "⚠ could not start keycloak, see $LOGS/keycloak-start.log"
+    fi
+  else
+    echo "⚠ KEYCLOAK_ENABLED=true but Keycloak is not reachable at $KC_URL (realm $KC_REALM)."
+    echo "  It is not a local Docker Keycloak, so start it yourself, or set KEYCLOAK_ENABLED=false in .env."
+  fi
+  # an existing Keycloak volume never re-imports the realm file: add what is
+  # missing (pms-portal client, fixture personas) once, without resetting it every run
+  if $KC_STARTED || kc_up; then
+    probe="$(curl -s -m 3 -X POST "$KC_URL/realms/$KC_REALM/protocol/openid-connect/token" -d grant_type=password -d client_id=pms-portal || true)"
+    if [[ "$probe" == *invalid_client* ]] && docker compose --profile auth ps --status running keycloak 2>/dev/null | grep -q keycloak; then
+      echo "▶ keycloak realm is missing the pms-portal client: running scripts/keycloak-sync-personas.sh"
+      ./scripts/keycloak-sync-personas.sh >"$LOGS/keycloak-sync.log" 2>&1 && echo "  done" || echo "⚠ sync failed, see $LOGS/keycloak-sync.log"
+    fi
+  fi
+fi
+
 pids=()
 killtree() { local c; for c in $(pgrep -P "$1"); do killtree "$c"; done; kill "$1" 2>/dev/null || true; }
-cleanup() { trap - EXIT INT TERM; echo; echo "■ stopping"; for p in "${pids[@]}"; do killtree "$p"; done; wait 2>/dev/null || true; }
+cleanup() {
+  trap - EXIT INT TERM; echo; echo "■ stopping"
+  for p in "${pids[@]}"; do killtree "$p"; done; wait 2>/dev/null || true
+  # stop Keycloak only if this run started it (its data volume is kept)
+  if $KC_STARTED && [ "${KEEP_KEYCLOAK:-false}" != "true" ]; then
+    echo "■ stopping keycloak (KEEP_KEYCLOAK=true keeps it running)"; docker compose --profile auth stop keycloak >/dev/null 2>&1 || true
+  fi
+}
 trap cleanup EXIT INT TERM
 
 export MOCK_DB_DSN="${MOCK_DB_DSN:-$DATABASE_URL}"

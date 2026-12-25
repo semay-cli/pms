@@ -41,6 +41,7 @@ npm run dev                               # :5173, proxies /api to :8080 (VITE_P
 
 # everything natively against the local DB (recommended)
 ./scripts/dev.sh [--seed]                 # --seed once: demo workflows + orders; ./scripts/reset-db.sh to wipe the PMS schemas
+                                          # KEYCLOAK_ENABLED=true: also starts/stops the local Keycloak container
 ./scripts/fixtures.sh run [-tag happy]    # end-to-end scenarios with fake users (needs the stack running)
 
 # full stack in Docker

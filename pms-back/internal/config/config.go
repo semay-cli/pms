@@ -48,6 +48,11 @@ type Config struct {
 	// X-Channel; with ChannelRequired the request is rejected instead.
 	DefaultChannel  string
 	ChannelRequired bool
+	// UILogin: "form" = the UI shows its own sign-in form and the backend
+	// checks the credentials with Keycloak; "redirect" = Keycloak's login page.
+	UILogin string
+	// AuthCookieSecure marks the session cookie Secure (set true behind HTTPS).
+	AuthCookieSecure bool
 
 	// IdempotencyTTL is how long Idempotency-Key responses of operation
 	// endpoints (retry, cancel, skip, decisions, ...) are replayable.
@@ -148,9 +153,11 @@ func Load() Config {
 			HTTPRequests: strings.ToLower(get("LOG_HTTP_REQUESTS", "writes")),
 		},
 
-		DefaultChannel:  strings.ToLower(get("DEFAULT_CHANNEL", "api")),
-		ChannelRequired: getBool("CHANNEL_REQUIRED", false),
-		IdempotencyTTL:  time.Duration(getInt("IDEMPOTENCY_TTL_HOURS", 24)) * time.Hour,
+		DefaultChannel:   strings.ToLower(get("DEFAULT_CHANNEL", "api")),
+		ChannelRequired:  getBool("CHANNEL_REQUIRED", false),
+		UILogin:          strings.ToLower(get("UI_LOGIN", "form")),
+		AuthCookieSecure: getBool("AUTH_COOKIE_SECURE", false),
+		IdempotencyTTL:   time.Duration(getInt("IDEMPOTENCY_TTL_HOURS", 24)) * time.Hour,
 	}
 }
 

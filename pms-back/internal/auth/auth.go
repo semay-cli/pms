@@ -12,8 +12,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/MicahParks/keyfunc/v3"
 	"github.com/gofiber/fiber/v2"
@@ -43,10 +45,35 @@ func New(ctx context.Context, cfg config.KeycloakConfig) (*Auth, error) {
 	}
 	a.kf = kf
 	zap.L().Info("keycloak auth enabled", zap.String("issuer", cfg.Issuer()), zap.String("jwks", cfg.JWKSURL()))
+	// keyfunc keeps retrying in the background, so an unreachable Keycloak
+	// does not stop the server; say so loudly, it is the usual reason the UI
+	// shows no login page and every API call gets 401.
+	if err := probe(ctx, cfg.JWKSURL()); err != nil {
+		zap.L().Warn("keycloak is NOT reachable: logins and token checks fail until it is (start it: docker compose --profile auth up -d keycloak)",
+			zap.String("jwks", cfg.JWKSURL()), zap.Error(err))
+	}
 	return a, nil
 }
 
 func (a *Auth) Enabled() bool { return a.cfg.Enabled }
+
+func probe(ctx context.Context, url string) error {
+	ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
+	if err != nil {
+		return err
+	}
+	res, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	res.Body.Close()
+	if res.StatusCode != http.StatusOK {
+		return fmt.Errorf("HTTP %d (does realm exist?)", res.StatusCode)
+	}
+	return nil
+}
 
 var DevPrincipal = domain.Principal{
 	Subject: "dev-user", Username: "dev-admin", Name: "Local Developer", Email: "dev@localhost",
@@ -80,7 +107,7 @@ func (a *Auth) Middleware() fiber.Handler {
 		// The admin UI is for system administrators only. Integrating systems
 		// work through the API with their own client (e.g. pms-api, client
 		// credentials). /me stays open so the UI can explain the refusal.
-		if a.cfg.ClientID != "" && p.Client == a.cfg.ClientID && !p.HasRole(a.cfg.UIRoles...) && !strings.HasSuffix(c.Path(), "/me") {
+		if a.cfg.ClientID != "" && p.Client == a.cfg.ClientID && !a.UIAllowed(p) && !strings.HasSuffix(c.Path(), "/me") {
 			return fiber.NewError(fiber.StatusForbidden, fmt.Sprintf(
 				"the %s UI is restricted to %s; integrate through the API with your own client", a.cfg.ClientID, strings.Join(a.cfg.UIRoles, " or ")))
 		}

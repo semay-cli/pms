@@ -85,6 +85,47 @@ paths:
           content:
             application/json:
               example: { keycloak_enabled: false, keycloak: { url: 'http://localhost:8180', realm: pms, client_id: pms-ui }, broker: rabbitmq }
+  /auth/login:
+    post:
+      tags: [System]
+      security: []
+      summary: Console sign-in (UI_LOGIN=form)
+      description: |
+        The backend checks the credentials with Keycloak (password grant on the UI client).
+        * **Who may sign in:** users with a `UI_ALLOWED_ROLES` role; others get 403.
+        * **On success:** returns a short-lived access token for `Authorization: Bearer` and sets the
+          refresh token in an `HttpOnly`, `SameSite=Strict` cookie `pms_session` (path `/api/v1/auth`).
+        * **Throttling:** 5 failures per username + IP within 5 minutes block that pair for 5 minutes (429).
+
+        For the console only. Integrating systems get tokens from Keycloak with their own client.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object, required: [username, password], properties: { username: { type: string }, password: { type: string, format: password } } }
+      responses:
+        '200': { $ref: '#/components/responses/Session' }
+        '400': { description: Missing username or password }
+        '401': { description: 'Invalid username or password (or account disabled / not fully set up)', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '403': { description: Not a console role, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: 'Sign-in disabled (KEYCLOAK_ENABLED=false or UI_LOGIN=redirect)' }
+        '429': { description: Too many failed attempts; see Retry-After }
+        '503': { description: Keycloak not reachable }
+  /auth/refresh:
+    post:
+      tags: [System]
+      security: []
+      summary: New access token from the pms_session cookie (rotates the cookie)
+      responses:
+        '200': { $ref: '#/components/responses/Session' }
+        '401': { description: No session, or it expired }
+        '403': { description: The account lost its console role }
+  /auth/logout:
+    post:
+      tags: [System]
+      security: []
+      summary: End the console session (also in Keycloak) and clear the cookie
+      responses: { '204': { description: Signed out } }
   /me:
     get:
       tags: [System]
@@ -724,6 +765,18 @@ components:
       description: Seconds to wait before repeating a request whose key is still being processed.
       schema: { type: integer, example: 1 }
   responses:
+    Session:
+      description: Signed in
+      headers:
+        Set-Cookie: { description: 'pms_session=<refresh token>; Path=/api/v1/auth; HttpOnly; SameSite=Strict', schema: { type: string } }
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              access_token: { type: string }
+              expires_in: { type: integer, description: seconds }
+              principal: { type: object, properties: { sub: { type: string }, username: { type: string }, name: { type: string }, roles: { type: array, items: { type: string } } } }
     Error:
       description: Error
       content:

@@ -88,6 +88,8 @@ cp .env.example .env        # DATABASE_URL = host=localhost user=bushu password=
                             # then installs 4 demo workflows + 22 demo orders (fake users, fake customers)
 ./scripts/dev.sh            # every later start: nothing is seeded
                             # logs: .dev/logs/*.log   ·   Ctrl+C stops everything
+                            # KEYCLOAK_ENABLED=true: also starts the Keycloak container (login at :8180)
+                            # and stops it on exit; KEEP_KEYCLOAK=true keeps it running
 ./scripts/fixtures.sh run   # end-to-end regression check: fresh orders for every scenario, PASS/FAIL per flow
 ```
 

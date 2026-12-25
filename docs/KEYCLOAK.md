@@ -9,7 +9,7 @@ KEYCLOAK_ENABLED=true
 | Mode | Behaviour |
 |---|---|
 | `false` | No login. Every request runs as `dev-admin` with all roles. Send `X-Dev-User: mary` / `X-Dev-Roles: approver` to simulate a specific user, which is handy for testing approvals and RBAC with curl. |
-| `true` | The UI redirects to Keycloak (Authorization Code + PKCE). The API requires `Authorization: Bearer <JWT>` and validates the signature (JWKS), expiry and issuer, plus the audience if one is set. Roles are enforced. |
+| `true` | The UI shows its own sign-in page (`UI_LOGIN=form`, default) or redirects to Keycloak (`UI_LOGIN=redirect`, Authorization Code + PKCE). The API requires `Authorization: Bearer <JWT>` and validates the signature (JWKS), expiry and issuer, plus the audience if one is set. Roles are enforced. |
 
 The UI learns the mode at runtime from `GET /api/v1/config`, so you don't need to rebuild the frontend when you toggle it.
 
@@ -83,6 +83,44 @@ For a user token, for example an approver deciding from their own app, use the `
 curl -s -X POST http://localhost:8180/realms/pms/protocol/openid-connect/token \
   -d grant_type=password -d client_id=pms-portal -d username=approver -d password=approver123
 ```
+
+## Sign-in page (in the UI)
+
+By default (`UI_LOGIN=form`) the console shows **its own sign-in page**. Users never see Keycloak, which stays the user and role store behind it.
+
+```
+browser ── POST /api/v1/auth/login {username,password} ──► backend ── password grant (pms-ui) ──► Keycloak
+        ◄── access token (memory) + pms_session cookie ───        ◄── tokens ─────────────────────
+```
+
+* The backend refuses users without a `UI_ALLOWED_ROLES` role at sign-in (403, with a clear message).
+* **Access token:** short-lived (Keycloak's access token lifespan), kept only in memory and refreshed automatically.
+* **Refresh token:** kept in the `pms_session` cookie, which is `HttpOnly` (page scripts can't read it), `SameSite=Strict` (other sites can't make the browser send it), and scoped to `/api/v1/auth`. A page reload restores the session through `POST /api/v1/auth/refresh`. Set `AUTH_COOKIE_SECURE=true` behind HTTPS.
+* **Sign out** calls `POST /api/v1/auth/logout`, which also ends the session in Keycloak.
+* **Wrong passwords** are throttled per username + IP (5 in 5 minutes, then a 5-minute block, 429) and per IP (50). The log records username, IP and outcome, never the password.
+* **Requirements:** the `pms-ui` client must allow *Direct access grants* (it does in `realm-export.json`). The UI and API must be served from the same origin (Vite and the nginx image proxy `/api`), so the cookie is sent.
+* **Trade-off:** with an in-app form, Keycloak-side features such as MFA, social login or "update password on first login" are not available through the console. Users with a pending required action are refused with Keycloak's reason. If you need those, set `UI_LOGIN=redirect` to use Keycloak's own page.
+
+## No login page?
+
+`KEYCLOAK_ENABLED=true` tells the backend and UI to use Keycloak at `KEYCLOAK_URL`. With a local URL (`localhost` / `127.0.0.1`), `./scripts/dev.sh` handles Keycloak for you:
+* it starts the Keycloak container (`docker compose --profile auth up -d keycloak`) and waits until the realm answers;
+* it runs `scripts/keycloak-sync-personas.sh` once if the realm is missing the `pms-portal` client (an older volume);
+* on Ctrl+C, it stops Keycloak again if this run started it (the data volume is kept). Use `KEEP_KEYCLOAK=true ./scripts/dev.sh` to leave it running.
+
+For a remote Keycloak it only warns. To check by hand:
+
+```bash
+docker compose --profile auth up -d keycloak      # http://localhost:8180
+curl -s localhost:8180/realms/pms/.well-known/openid-configuration | head -c 80   # should print JSON
+```
+
+When Keycloak is down, three places tell you:
+* `dev.sh` prints a warning, if it could not start Keycloak.
+* The server logs `keycloak is NOT reachable`.
+* The sign-in page answers "the login server (Keycloak) is not reachable" (redirect mode: "Cannot reach the login server (Keycloak)").
+
+After restarting Keycloak, reload the page.
 
 ## Admin-only console
 

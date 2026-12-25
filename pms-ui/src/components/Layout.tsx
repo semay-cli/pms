@@ -45,7 +45,7 @@ export function Layout() {
         <div className="border-t border-slate-100 p-3">
           <div className="flex items-center gap-1.5 text-[11px] text-slate-500">
             {authEnabled ? <ShieldCheck className="h-3.5 w-3.5 text-emerald-600" /> : <ShieldOff className="h-3.5 w-3.5 text-amber-600" />}
-            {authEnabled ? 'Keycloak auth' : 'Auth disabled (dev)'}
+            {authEnabled ? 'Signed in' : 'Auth disabled (dev)'}
           </div>
           <div className="mt-1.5 truncate text-sm font-medium">{principal?.name || principal?.username}</div>
           <div className="mt-1 flex flex-wrap gap-1">

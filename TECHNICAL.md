@@ -405,6 +405,8 @@ Other measures: secret variables are write-only through the API and masked in st
 | `KEYCLOAK_ENABLED` | false | auth toggle |
 | `KEYCLOAK_URL` / `KEYCLOAK_PUBLIC_URL` | http://localhost:8180 | JWKS base / issuer base |
 | `KEYCLOAK_REALM` / `KEYCLOAK_CLIENT_ID` / `KEYCLOAK_CLIENT_SECRET` / `KEYCLOAK_AUDIENCE` | pms / pms-ui / – / – | |
+| `UI_LOGIN` | `form` | `form`: the UI's own sign-in page; the backend checks the credentials with Keycloak (`/auth/login`, `/auth/refresh`, `/auth/logout`). `redirect`: Keycloak's login page (OIDC + PKCE). |
+| `AUTH_COOKIE_SECURE` | `false` | Marks the session cookie `Secure`. Set `true` behind HTTPS. |
 | `UI_ALLOWED_ROLES` | `workflow_admin` | Roles a token issued to `KEYCLOAK_CLIENT_ID` (the admin UI) needs; others get 403 except on `/me`. Integrating systems use their own client. |
 | `DEFAULT_HTTP_TIMEOUT_MS` | 30000 | per-call timeout when the stage has none |
 | `ALLOW_INTERNAL_SQL` | false | reserved flag (plumbed into executor deps, not enforced yet) |

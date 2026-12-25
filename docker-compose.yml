@@ -114,6 +114,8 @@ services:
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
       KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:-}
       UI_ALLOWED_ROLES: ${UI_ALLOWED_ROLES:-workflow_admin}
+      UI_LOGIN: ${UI_LOGIN:-form}
+      AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
     ports: ["${BACKEND_HOST_PORT:-8080}:8080"]
     depends_on:
       postgres: { condition: service_healthy }

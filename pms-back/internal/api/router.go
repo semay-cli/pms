@@ -61,6 +61,10 @@ func (s *Server) App() *fiber.App {
 	// ---- public
 	app.Get("/api/v1/health", s.health)
 	app.Get("/api/v1/config", s.publicConfig)
+	// in-app sign-in (UI_LOGIN=form); public, the backend talks to Keycloak
+	app.Post("/api/v1/auth/login", s.login)
+	app.Post("/api/v1/auth/refresh", s.refreshSession)
+	app.Post("/api/v1/auth/logout", s.logout)
 	app.Get("/api/openapi.yaml", func(c *fiber.Ctx) error {
 		c.Set(fiber.HeaderContentType, "application/yaml")
 		return c.Send(s.OpenAPI)
