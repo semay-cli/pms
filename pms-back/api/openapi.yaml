@@ -185,7 +185,13 @@ paths:
               schema: { $ref: '#/components/schemas/Error' }
               example: { error: 'invalid request: channel is required (body field "channel" or X-Channel header)', status: 400 }
         '403': { description: '`allow_draft` used without workflow_admin, or the caller lacks operator/api_client', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
-        '404': { description: Workflow not found or it has no runnable (published) version, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '404': { description: 'Workflow not found, it has no published version, the requested `version` does not exist, or it is a draft and `allow_draft` was not set', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409':
+          description: The requested `version` is archived. Restore it, or omit `version` to use the latest published one.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: 'conflict: workflow "get_user_privileges" v1 is archived and cannot start new orders (restore it, or omit version to use the latest published one)', status: 409 }
         '422':
           description: The channel is unknown, disabled or not allowed for this workflow, or the idempotency key was already used with a different request.
           content:
@@ -425,8 +431,33 @@ paths:
   /versions/{versionId}/archive:
     post:
       tags: [Versions]
+      summary: Archive a published version (retire it)
+      description: |
+        workflow_admin only. An archived version starts **no new orders**, not even when a caller names it
+        with an explicit `version` (that is 409). Orders already running on it finish normally, and
+        retry/skip/cancel keep working for them. Idempotent replays of existing initiate keys still return
+        their order. Undo with `POST /versions/{versionId}/restore`.
       parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: versionId, required: true, schema: { type: string } }]
-      responses: { '200': { description: Archived } }
+      responses:
+        '200': { description: Archived, content: { application/json: { example: { status: archived } } } }
+        '409': { description: The version is a draft (publish or delete it instead), content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /versions/{versionId}/restore:
+    post:
+      tags: [Versions]
+      summary: Restore an archived version (back to published)
+      description: |
+        workflow_admin only. The version can start new orders again. It becomes the **default** for
+        callers that omit `version` only if it has the highest published version number; otherwise it is
+        reachable with an explicit `version`. The graph is unchanged (versions are immutable).
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: versionId, required: true, schema: { type: string } }]
+      responses:
+        '200':
+          description: Restored
+          content:
+            application/json:
+              schema: { type: object, properties: { status: { type: string, example: published }, version: { $ref: '#/components/schemas/WorkflowVersion' } } }
+        '404': { description: Version not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409': { description: The version is not archived, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /versions/{versionId}/export:
     get:
       tags: [Versions]
@@ -695,7 +726,7 @@ components:
       properties:
         workflow_key: { type: string }
         channel: { type: string, example: mobile, description: 'channel key (web, mobile, partner, ...). Falls back to the X-Channel header, then DEFAULT_CHANNEL. Case-insensitive.' }
-        version: { type: integer, description: omit for latest published }
+        version: { type: integer, description: 'omit for the latest published version. An explicit version must be published (or a draft with allow_draft); archived versions are refused with 409' }
         payload: { type: object, description: arbitrary JSON, available as order.* }
         external_ref: { type: string }
         idempotency_key: { type: string, description: 'alternative to the Idempotency-Key header (this field wins); unique per channel, never expires' }

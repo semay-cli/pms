@@ -231,6 +231,20 @@ func (s *Server) archiveVersion(c *fiber.Ctx) error {
 	return c.JSON(fiber.Map{"status": "archived"})
 }
 
+// restoreVersion makes an archived version publishable again (status
+// published). New orders without an explicit version still use the highest
+// published version number.
+func (s *Server) restoreVersion(c *fiber.Ctx) error {
+	if err := s.Store.RestoreVersion(c.Context(), c.Params("versionId")); err != nil {
+		return err
+	}
+	v, err := s.Store.GetVersion(c.Context(), nil, c.Params("versionId"))
+	if err != nil {
+		return err
+	}
+	return c.JSON(fiber.Map{"status": v.Status, "version": v})
+}
+
 func (s *Server) deleteVersion(c *fiber.Ctx) error {
 	if err := s.Store.DeleteDraft(c.Context(), c.Params("versionId")); err != nil {
 		return err

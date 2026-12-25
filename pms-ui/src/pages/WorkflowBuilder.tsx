@@ -5,7 +5,7 @@ import {
   ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, MarkerType, useReactFlow,
   type Connection, type Edge, type EdgeChangeset, type NodeChangeset,
 } from '@xyflow/react'
-import { AlertTriangle, ArrowLeft, CheckCircle2, CopyPlus, Download, FlaskConical, Rocket, Save, Settings2, Trash2, Archive } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, CheckCircle2, CopyPlus, Download, FlaskConical, Rocket, Save, Settings2, Trash2, Archive, ArchiveRestore } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
@@ -221,7 +221,22 @@ function BuilderInner() {
   }
   async function archive() {
     if (!draft) return
-    await api.archiveVersion(draft.id).then(() => toast.success('Archived')).catch((e) => toast.error(e.message))
+    await api.archiveVersion(draft.id).then(() => toast.success(`v${draft.version} archived — it no longer starts new orders; running orders finish normally`)).catch((e) => toast.error(e.message))
+    qc.invalidateQueries({ queryKey: ['workflow', id] })
+    qc.invalidateQueries({ queryKey: ['versions', id] })
+    qc.invalidateQueries({ queryKey: ['version', draft.id] })
+  }
+  async function restore() {
+    if (!draft) return
+    await api.restoreVersion(draft.id)
+      .then(() => {
+        const newer = versions?.some((v) => v.status === 'published' && v.version > draft.version)
+        toast.success(newer
+          ? `v${draft.version} restored. A newer published version is still the default; callers must request version ${draft.version} explicitly`
+          : `v${draft.version} restored — new orders use it again`)
+      })
+      .catch((e) => toast.error(e.message))
+    qc.invalidateQueries({ queryKey: ['workflow', id] })
     qc.invalidateQueries({ queryKey: ['versions', id] })
     qc.invalidateQueries({ queryKey: ['version', draft.id] })
   }
@@ -271,9 +286,10 @@ function BuilderInner() {
               <Button size="sm" variant="ghost" onClick={deleteDraft} title="Delete draft"><Trash2 className="h-3.5 w-3.5" /></Button>
             </>
           )}
-          {isAdmin && <Button size="sm" variant="outline" onClick={testRun} title="Start an order with the sample payload"><FlaskConical className="h-3.5 w-3.5" />Test run</Button>}
+          {isAdmin && draft.status !== 'archived' && <Button size="sm" variant="outline" onClick={testRun} title="Start an order with the sample payload"><FlaskConical className="h-3.5 w-3.5" />Test run</Button>}
           {isAdmin && <Button size="sm" variant="ghost" onClick={exportJson} title="Export JSON"><Download className="h-3.5 w-3.5" /></Button>}
-          {isAdmin && draft.status === 'published' && <Button size="sm" variant="ghost" onClick={archive} title="Archive version"><Archive className="h-3.5 w-3.5" /></Button>}
+          {isAdmin && draft.status === 'published' && <Button size="sm" variant="ghost" onClick={archive} title="Archive version (stops new orders on it; running orders finish)"><Archive className="h-3.5 w-3.5" /></Button>}
+          {isAdmin && draft.status === 'archived' && <Button size="sm" variant="outline" onClick={restore} title="Publish this version again so it can start new orders"><ArchiveRestore className="h-3.5 w-3.5" />Restore</Button>}
           {isAdmin && draft.status !== 'draft' && !wf.draft_version_id && <Button size="sm" variant="primary" onClick={newDraft}><CopyPlus className="h-3.5 w-3.5" />Edit as new version</Button>}
           {isAdmin && draft.status === 'draft' && <Button size="sm" variant="primary" loading={busy === 'publish'} onClick={publish}><Rocket className="h-3.5 w-3.5" />Publish</Button>}
         </div>

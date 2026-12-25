@@ -167,7 +167,9 @@ for example a REST call to `/api/inventory/release` using `{{steps.check_invento
 
 * **Publish** freezes the version. New orders use the latest published version.
 * To change a published workflow, use **Edit as new version**, which creates draft v2 cloned from v1. Orders already running stay on v1.
-* **Archive** stops new orders on a version. **Export** downloads JSON that you can import elsewhere (Workflows → Import).
+* **Archive** (box icon, on a published version) stops all new orders on that version, even from callers that ask for it by number. Orders already running on it finish normally. Publishing a new version does not archive the old one for you.
+* **Restore** (on an archived version) publishes it again. If a newer version is published, the newer one stays the default and the restored one is used only when a caller asks for it by number. To make old content the default again, use **Edit as new version** on it and publish.
+* **Export** downloads JSON that you can import elsewhere (Workflows → Import).
 
 ## 8. Run orders
 

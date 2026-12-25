@@ -105,7 +105,10 @@ Each mock service owns its schema (`mock_rest`, `mock_soap`). The seed creates `
 ## 4. Workflow model
 
 * A **workflow** has many **versions**. At most one draft exists at a time. `POST /workflows/:id/versions {from_version_id}` clones a version into a new draft.
-* **Publish** validates the graph (`engine.Validate`) and freezes the version. New orders without an explicit `version` use the newest published version. Archived versions stop accepting new orders, but orders already running on them finish.
+* **Publish** validates the graph (`engine.Validate`) and freezes the version. New orders without an explicit `version` use the newest published version. Publishing does not archive older versions; they stay reachable with an explicit `version` until archived.
+* **Archive** (`POST /versions/:id/archive`) retires a version. It starts no new orders, even with an explicit `version` (409 from `store.ResolveVersion`). Orders already running on it finish, retry/skip/cancel keep working, and idempotent replays still return their order.
+* **Restore** (`POST /versions/:id/restore`) sets an archived version back to published. It becomes the default again only if it has the highest published version number.
+* An explicit `version` that is a draft needs `allow_draft: true` (workflow_admin), otherwise 404.
 * A **stage** has a unique `key` (used in `steps.<key>`), a `type`, and a type-specific `config`. Every stage also has:
   * `inputs`: named mappings evaluated before execution, available as `input.<name>`.
   * `outputs`: extractors evaluated after execution against the response, stored in `steps.<key>.output.<name>`.

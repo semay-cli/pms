@@ -73,6 +73,7 @@ export const api = {
   validateVersion: (id: string) => post<{ issues: Issue[] }>(`/versions/${id}/validate`),
   publishVersion: (id: string) => post<{ version: WorkflowVersion; issues: Issue[] }>(`/versions/${id}/publish`),
   archiveVersion: (id: string) => post<void>(`/versions/${id}/archive`),
+  restoreVersion: (id: string) => post<{ status: string; version: WorkflowVersion }>(`/versions/${id}/restore`),
   deleteVersion: (id: string) => del<void>(`/versions/${id}`),
   exportVersion: (id: string) => get<unknown>(`/versions/${id}/export`),
   testStage: (b: unknown) => post<TestResult>('/stages/test', b),

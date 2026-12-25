@@ -229,7 +229,10 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 	}
 	v, err := e.Store.ResolveVersion(ctx, req.WorkflowKey, req.Version, req.AllowDraft)
 	if err != nil {
-		if errors.Is(err, store.ErrNotFound) {
+		if err == store.ErrNotFound { // bare sentinel: nothing matched (wrapped ones carry their own message)
+			if req.Version > 0 {
+				return nil, false, fmt.Errorf("%w: workflow %q has no version %d", ErrNotFound, req.WorkflowKey, req.Version)
+			}
 			return nil, false, fmt.Errorf("%w: no runnable version for workflow %q (publish one first)", ErrNotFound, req.WorkflowKey)
 		}
 		return nil, false, err

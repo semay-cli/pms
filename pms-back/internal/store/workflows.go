@@ -159,8 +159,20 @@ func (s *Store) ResolveVersion(ctx context.Context, workflowKey string, version 
 	var id string
 	var err error
 	if version > 0 {
-		err = s.Pool.QueryRow(ctx, `SELECT v.id FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id
-			WHERE (w.key=$1 OR w.id::text=$1) AND v.version=$2 AND (v.status<>'draft' OR $3)`, workflowKey, version, allowDraft).Scan(&id)
+		// an explicit version must be published (or a draft with allowDraft);
+		// archived versions are retired and never start new orders
+		var status string
+		err = s.Pool.QueryRow(ctx, `SELECT v.id, v.status FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id
+			WHERE (w.key=$1 OR w.id::text=$1) AND v.version=$2`, workflowKey, version).Scan(&id, &status)
+		if err == nil {
+			switch {
+			case status == domain.VersionArchived:
+				return nil, fmt.Errorf("%w: workflow %q v%d is archived and cannot start new orders (restore it, or omit version to use the latest published one)",
+					ErrConflict, workflowKey, version)
+			case status == domain.VersionDraft && !allowDraft:
+				return nil, fmt.Errorf("%w: workflow %q v%d is a draft (workflow_admin may run it with allow_draft: true)", ErrNotFound, workflowKey, version)
+			}
+		}
 	} else {
 		err = s.Pool.QueryRow(ctx, `SELECT v.id FROM workflow_versions v JOIN workflows w ON w.id=v.workflow_id
 			WHERE (w.key=$1 OR w.id::text=$1) AND v.status='published' ORDER BY v.version DESC LIMIT 1`, workflowKey).Scan(&id)
@@ -374,6 +386,23 @@ func (s *Store) PublishVersion(ctx context.Context, versionID, actor string) err
 	}
 	if tag.RowsAffected() == 0 {
 		return fmt.Errorf("%w: version is not a draft", ErrConflict)
+	}
+	return nil
+}
+
+// RestoreVersion puts an archived version back to published, so it can start
+// new orders again. It does not become the default unless it is the highest
+// published version number.
+func (s *Store) RestoreVersion(ctx context.Context, versionID string) error {
+	tag, err := s.Pool.Exec(ctx, `UPDATE workflow_versions SET status='published', updated_at=now() WHERE id=$1 AND status='archived'`, versionID)
+	if err != nil {
+		return err
+	}
+	if tag.RowsAffected() == 0 {
+		if _, gerr := s.GetVersion(ctx, nil, versionID); gerr != nil {
+			return gerr
+		}
+		return fmt.Errorf("%w: only archived versions can be restored", ErrConflict)
 	}
 	return nil
 }

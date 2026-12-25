@@ -94,6 +94,7 @@ func (s *Server) App() *fiber.App {
 	v1.Post("/versions/:versionId/validate", admin, s.validateVersion)
 	v1.Post("/versions/:versionId/publish", admin, s.publishVersion)
 	v1.Post("/versions/:versionId/archive", admin, s.archiveVersion)
+	v1.Post("/versions/:versionId/restore", admin, s.restoreVersion)
 	v1.Get("/versions/:versionId/export", admin, s.exportVersion)
 
 	v1.Post("/stages/test", admin, s.testStage)
