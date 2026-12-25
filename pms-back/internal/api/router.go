@@ -90,6 +90,9 @@ func (s *Server) App() *fiber.App {
 
 	v1.Get("/versions/:versionId", readers, s.getVersion)
 	v1.Put("/versions/:versionId", admin, s.saveVersion)
+	v1.Put("/versions/:versionId/live", admin, s.saveLiveVersion)
+	v1.Get("/versions/:versionId/revisions", admin, s.listVersionRevisions)
+	v1.Get("/versions/:versionId/revisions/:revision", admin, s.getVersionRevision)
 	v1.Delete("/versions/:versionId", admin, s.deleteVersion)
 	v1.Post("/versions/:versionId/validate", admin, s.validateVersion)
 	v1.Post("/versions/:versionId/publish", admin, s.publishVersion)

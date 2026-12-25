@@ -113,6 +113,7 @@ services:
       KEYCLOAK_CLIENT_ID: ${KEYCLOAK_CLIENT_ID:-pms-ui}
       KEYCLOAK_CLIENT_SECRET: ${KEYCLOAK_CLIENT_SECRET:-}
       KEYCLOAK_AUDIENCE: ${KEYCLOAK_AUDIENCE:-}
+      UI_ALLOWED_ROLES: ${UI_ALLOWED_ROLES:-workflow_admin}
     ports: ["${BACKEND_HOST_PORT:-8080}:8080"]
     depends_on:
       postgres: { condition: service_healthy }

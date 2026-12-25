@@ -163,11 +163,18 @@ func orderEvent(o *domain.Order, extra map[string]any) map[string]any {
 
 // --------------------------------------------------------------- versions
 
-// Version returns a version graph; published/archived ones are cached forever
-// (they are immutable).
+// Version returns a version graph. Published/archived graphs are cached and
+// revalidated by their revision number (one cheap query), so a live edit made
+// through any server instance is picked up at the next stage.
 func (e *Engine) Version(ctx context.Context, id string) (*domain.WorkflowVersion, error) {
-	if v, ok := e.versions.Load(id); ok {
-		return v.(*domain.WorkflowVersion), nil
+	if c, ok := e.versions.Load(id); ok {
+		cached := c.(*domain.WorkflowVersion)
+		rev, err := e.Store.CurrentRevision(ctx, id)
+		if err != nil || rev == cached.Revision {
+			return cached, nil // on a lookup error keep using the cached graph
+		}
+		e.logger(ctx).Info("workflow version changed by a live edit; reloading",
+			zap.String("version_id", id), zap.Int("from_revision", cached.Revision), zap.Int("to_revision", rev))
 	}
 	v, err := e.Store.GetVersion(ctx, nil, id)
 	if err != nil {
@@ -424,7 +431,7 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 	}
 
 	// ---- tx1: claim the stage
-	exec := &domain.StageExecution{OrderID: o.ID, StageKey: stage.Key, StageName: stage.Name, StageType: stage.Type,
+	exec := &domain.StageExecution{OrderID: o.ID, StageKey: stage.Key, StageName: stage.Name, StageType: stage.Type, VersionRevision: &v.Revision,
 		Attempt: max(msg.Attempt, 1), RunSeq: msg.RunSeq, Status: domain.ExecRunning, IsCompensation: msg.Compensation, Actor: "system"}
 	ob := &outbox{}
 	duplicate := false

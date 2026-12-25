@@ -385,7 +385,9 @@ func (a *app) connect(ctx context.Context) error {
 	a.auth = &authenticator{enabled: cfg.KeycloakEnabled, tokens: map[string]token{}}
 	if cfg.KeycloakEnabled {
 		a.auth.tokenURL = fmt.Sprintf("%s/realms/%s/protocol/openid-connect/token", strings.TrimRight(cfg.Keycloak.URL, "/"), cfg.Keycloak.Realm)
-		a.auth.uiClient = cfg.Keycloak.ClientID
+		// personas log in through an integration client, not the admin UI
+		// client (pms-ui only admits UI_ALLOWED_ROLES)
+		a.auth.uiClient = firstNonEmptyEnv("FIXTURES_USER_CLIENT", "pms-portal")
 		fmt.Println("auth: Keycloak — logging in as each persona")
 	} else {
 		fmt.Println("auth: disabled — impersonating personas with X-Dev-User / X-Dev-Roles")
@@ -802,4 +804,11 @@ func (a *app) send(ctx context.Context, st Step, path string, body map[string]an
 		return fmt.Errorf("repeat with the same Idempotency-Key was executed again (replayed=%q)", hdr.Get("Idempotent-Replayed"))
 	}
 	return nil
+}
+
+func firstNonEmptyEnv(key, def string) string {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		return v
+	}
+	return def
 }

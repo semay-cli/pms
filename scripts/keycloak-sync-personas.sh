@@ -21,6 +21,15 @@ kc() { docker compose --profile auth exec -T keycloak /opt/keycloak/bin/kcadm.sh
 kc config credentials --server http://localhost:8080 --realm master \
   --user "$ADMIN_USER" --password "$ADMIN_PASS" >/dev/null
 
+# integration client for user tokens (fixtures, partner apps); pms-ui admits admins only
+if kc get clients -r "$REALM" -q clientId=pms-portal --fields id | grep -q '"id"'; then
+  echo "client pms-portal exists"
+else
+  kc create clients -r "$REALM" -s clientId=pms-portal -s 'name=Integration portal (user tokens)' -s enabled=true \
+    -s publicClient=true -s standardFlowEnabled=false -s directAccessGrantsEnabled=true >/dev/null
+  echo "create client pms-portal"
+fi
+
 # username<TAB>password<TAB>first<TAB>last<TAB>role,role
 python3 - <<'EOF' |
 import json

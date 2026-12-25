@@ -107,6 +107,16 @@ Each mock service owns its schema (`mock_rest`, `mock_soap`). The seed creates `
 * A **workflow** has many **versions**. At most one draft exists at a time. `POST /workflows/:id/versions {from_version_id}` clones a version into a new draft.
 * **Publish** validates the graph (`engine.Validate`) and freezes the version. New orders without an explicit `version` use the newest published version. Publishing does not archive older versions; they stay reachable with an explicit `version` until archived.
 * **Archive** (`POST /versions/:id/archive`) retires a version. It starts no new orders, even with an explicit `version` (409 from `store.ResolveVersion`). Orders already running on it finish, retry/skip/cancel keep working, and idempotent replays still return their order.
+* **Two ways to change a published version:**
+  * **Edit as new version** (`POST /workflows/:id/versions {from_version_id}`) creates a draft. Running orders stay on the old version.
+  * **Edit live** (`PUT /versions/:id/live`) changes the published (or archived) version in place:
+    * it must pass validation (422 otherwise);
+    * stages that unfinished orders are on cannot be removed or change type (409);
+    * `expected_revision` guards against concurrent edits (409);
+    * the old definition is kept in `workflow_version_revisions` (`GET /versions/:id/revisions[/:rev]`), `revision` goes up by one, every unfinished order gets a `workflow.version_edited` event, and those orders use the new definition from their next stage;
+    * `stage_executions.version_revision` records the definition revision each execution ran with.
+
+    To roll back, load an earlier revision and save it live again.
 * **Restore** (`POST /versions/:id/restore`) sets an archived version back to published. It becomes the default again only if it has the highest published version number.
 * An explicit `version` that is a draft needs `allow_draft: true` (workflow_admin), otherwise 404.
 * A **stage** has a unique `key` (used in `steps.<key>`), a `type`, and a type-specific `config`. Every stage also has:
@@ -365,7 +375,7 @@ Errors use the shape `{"error": "...", "status": 4xx}`. Every response carries `
 ## 11. Security & RBAC
 
 * `KEYCLOAK_ENABLED=false`: every request runs as a dev principal holding all roles. `X-Dev-User` and `X-Dev-Roles: approver,operator` simulate other users, which helps when testing RBAC and approvals.
-* `KEYCLOAK_ENABLED=true`: the `Authorization: Bearer` JWT is verified against `KEYCLOAK_URL/realms/<realm>/protocol/openid-connect/certs` (cached and refreshed), and the issuer must equal `KEYCLOAK_PUBLIC_URL/realms/<realm>`. `KEYCLOAK_AUDIENCE` is optional. Roles come from `realm_access.roles` and `resource_access.*.roles`.
+* `KEYCLOAK_ENABLED=true`: the `Authorization: Bearer` JWT is verified against `KEYCLOAK_URL/realms/<realm>/protocol/openid-connect/certs` (cached and refreshed), and the issuer must equal `KEYCLOAK_PUBLIC_URL/realms/<realm>`. `KEYCLOAK_AUDIENCE` is optional. Roles come from `realm_access.roles` and `resource_access.*.roles`. The token's `azp` (client) is kept on the principal. Tokens of the UI client need a `UI_ALLOWED_ROLES` role, so only system administrators can use the console, while operators, approvers and machines use the API through their own clients (`pms-api` for client credentials, `pms-portal` for user tokens).
 
 | Role | Can |
 |---|---|
@@ -395,6 +405,7 @@ Other measures: secret variables are write-only through the API and masked in st
 | `KEYCLOAK_ENABLED` | false | auth toggle |
 | `KEYCLOAK_URL` / `KEYCLOAK_PUBLIC_URL` | http://localhost:8180 | JWKS base / issuer base |
 | `KEYCLOAK_REALM` / `KEYCLOAK_CLIENT_ID` / `KEYCLOAK_CLIENT_SECRET` / `KEYCLOAK_AUDIENCE` | pms / pms-ui / – / – | |
+| `UI_ALLOWED_ROLES` | `workflow_admin` | Roles a token issued to `KEYCLOAK_CLIENT_ID` (the admin UI) needs; others get 403 except on `/me`. Integrating systems use their own client. |
 | `DEFAULT_HTTP_TIMEOUT_MS` | 30000 | per-call timeout when the stage has none |
 | `ALLOW_INTERNAL_SQL` | false | reserved flag (plumbed into executor deps, not enforced yet) |
 | `LOG_LEVEL` | info | debug/info/warn/error |

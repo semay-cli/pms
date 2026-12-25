@@ -77,6 +77,13 @@ func (a *Auth) Middleware() fiber.Handler {
 			return fiber.NewError(fiber.StatusUnauthorized, "invalid token: "+err.Error())
 		}
 		c.Locals(localsKey, p)
+		// The admin UI is for system administrators only. Integrating systems
+		// work through the API with their own client (e.g. pms-api, client
+		// credentials). /me stays open so the UI can explain the refusal.
+		if a.cfg.ClientID != "" && p.Client == a.cfg.ClientID && !p.HasRole(a.cfg.UIRoles...) && !strings.HasSuffix(c.Path(), "/me") {
+			return fiber.NewError(fiber.StatusForbidden, fmt.Sprintf(
+				"the %s UI is restricted to %s; integrate through the API with your own client", a.cfg.ClientID, strings.Join(a.cfg.UIRoles, " or ")))
+		}
 		return c.Next()
 	}
 }
@@ -104,8 +111,9 @@ func (a *Auth) parse(raw string) (*domain.Principal, error) {
 		Email:    str(claims["email"]),
 		Name:     str(claims["name"]),
 	}
+	p.Client = str(claims["azp"])
 	if p.Username == "" {
-		p.Username = str(claims["azp"]) // service account (client credentials)
+		p.Username = p.Client // service account (client credentials)
 	}
 	roles := map[string]bool{}
 	if ra, ok := claims["realm_access"].(map[string]any); ok {

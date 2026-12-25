@@ -49,7 +49,7 @@ The stack must be running (`./scripts/dev.sh`, or Docker).
 
 * **Auth disabled** (`KEYCLOAK_ENABLED=false`): the CLI sends `X-Dev-User` / `X-Dev-Roles`, so `decided_by`, `actor` and the
   audit trail show the persona. Do the same with curl: `-H 'X-Dev-User: mary.manager' -H 'X-Dev-Roles: approver'`.
-* **Keycloak:** the CLI logs in as each persona (password grant through client `pms-ui`, or client_credentials for `storefront`).
+* **Keycloak:** the CLI logs in as each persona (password grant through client `pms-portal`, override with `FIXTURES_USER_CLIENT`; `pms-ui` only admits admins, or client_credentials for `storefront`).
   You can log in to the UI as any of them. The original `admin` / `approver` / `operator` users still exist.
   A **new** Keycloak volume imports them from the realm file. An existing volume does not, so run
   `./scripts/keycloak-sync-personas.sh` once while Keycloak is up. It is safe to re-run.

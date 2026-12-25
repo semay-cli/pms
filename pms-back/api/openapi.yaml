@@ -10,7 +10,9 @@ info:
 
     **Authentication**: when `KEYCLOAK_ENABLED=true` send `Authorization: Bearer <access token>`
     issued by the Keycloak realm (roles `workflow_admin`, `operator`, `approver`, `api_client`).
-    Machine clients use the client-credentials grant of client `pms-api`.
+    Integrating systems use their own client, e.g. the client-credentials grant of `pms-api`.
+    Tokens issued to the admin UI client (`KEYCLOAK_CLIENT_ID`, `pms-ui`) need one of `UI_ALLOWED_ROLES`
+    (default `workflow_admin`); other UI users get 403 everywhere except `/me`.
     When disabled, no header is needed (a dev admin is injected); `X-Dev-User` and `X-Dev-Roles`
     headers can be used to simulate other users.
 
@@ -417,6 +419,76 @@ paths:
         content: { application/json: { schema: { $ref: '#/components/schemas/WorkflowVersion' } } }
       responses: { '200': { description: Saved; returns validation issues }, '409': { description: Not a draft } }
     delete: { parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }], tags: [Versions], summary: Delete an unused draft, responses: { '204': { description: Deleted } } }
+  /versions/{versionId}/live:
+    put:
+      tags: [Versions]
+      summary: Edit a published (or archived) version in place, without a draft
+      description: |
+        workflow_admin only. Replaces the graph of a published or archived version. The alternative,
+        `POST /workflows/{id}/versions`, creates a new draft version instead.
+
+        * **Who uses the change:** new orders immediately; unfinished orders on this version from their
+          next stage on. Every server instance picks it up, because the engine re-checks the version's
+          `revision`.
+        * **Validation:** errors are refused with 422, because a published version must stay runnable.
+        * **Guard:** stages that unfinished orders are currently on cannot be removed or change type (409).
+        * **Optimistic lock:** send `expected_revision` (the `revision` you loaded). If someone else saved
+          in between, the request is 409.
+        * **Audit:** the replaced definition is kept (see `/versions/{versionId}/revisions`), `revision`
+          is incremented, each stage execution records the `version_revision` it ran with, and every
+          unfinished order gets a `workflow.version_edited` event.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }, { in: path, name: versionId, required: true, schema: { type: string } }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              allOf:
+                - { $ref: '#/components/schemas/WorkflowVersion' }
+                - type: object
+                  properties:
+                    expected_revision: { type: integer, description: 'revision you loaded; 0/omitted skips the check' }
+                    note: { type: string, description: what changed and why (history + order audit trail) }
+      responses:
+        '200':
+          description: Saved
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  version: { $ref: '#/components/schemas/WorkflowVersion' }
+                  issues: { type: array, items: { type: object } }
+                  active_orders: { type: integer, description: unfinished orders that will use the new definition }
+        '404': { description: Version not found, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '409':
+          description: 'The version is a draft (use PUT /versions/{versionId}), it changed since you loaded it, or the change would remove or retype a stage that running orders are on'
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Error' }
+              example: { error: 'conflict: cannot remove or change the type of stages that running orders are on: "manager_approval" (ORD-20261225-AB12CD). Keep those stages, or let the orders finish (or cancel them) first', status: 409 }
+        '422': { description: 'Validation errors; body has `issues`' }
+  /versions/{versionId}/revisions:
+    get:
+      tags: [Versions]
+      summary: History of live edits (newest first)
+      description: Each entry is the definition that a live edit replaced. Revision 1 is the version as published.
+      parameters: [{ in: path, name: versionId, required: true, schema: { type: string } }]
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/VersionRevision' } } } }
+  /versions/{versionId}/revisions/{revision}:
+    get:
+      tags: [Versions]
+      summary: One earlier revision with its full definition
+      description: To roll back, send its `definition` to `PUT /versions/{versionId}/live`.
+      parameters:
+        - { in: path, name: versionId, required: true, schema: { type: string } }
+        - { in: path, name: revision, required: true, schema: { type: integer, minimum: 1 } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/VersionRevision' } } } }
+        '404': { description: No such revision, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
   /versions/{versionId}/validate:
     post:
       tags: [Versions]
@@ -783,6 +855,7 @@ components:
         stage_type: { type: string }
         attempt: { type: integer }
         run_seq: { type: integer }
+        version_revision: { type: integer, description: revision of the workflow definition this execution ran with }
         status: { type: string, enum: [RUNNING, WAITING, WAITING_APPROVAL, COMPLETED, FAILED, CANCELLED, SKIPPED] }
         outcome: { type: string }
         input: { type: object }
@@ -822,12 +895,26 @@ components:
         trigger: { type: string, description: 'success | failure | approved | rejected | timeout | empty | <branch> | *' }
         label: { type: string }
         priority: { type: integer }
+    VersionRevision:
+      type: object
+      properties:
+        id: { type: string }
+        version_id: { type: string }
+        revision: { type: integer, description: the revision this snapshot was }
+        replaced_by: { type: string }
+        note: { type: string }
+        replaced_at: { type: string, format: date-time }
+        definition: { type: object, description: 'start_stage_key, settings, changelog, stages, transitions (only on GET /revisions/{revision})' }
     WorkflowVersion:
       type: object
       properties:
         id: { type: string }
         version: { type: integer }
         status: { type: string, enum: [draft, published, archived] }
+        revision: { type: integer, readOnly: true, description: 'live edits of a published version; 1 = as published' }
+        edited_by: { type: string, readOnly: true }
+        edited_at: { type: string, format: date-time, readOnly: true }
+        active_orders: { type: integer, readOnly: true, description: 'GET only: unfinished orders on this version' }
         start_stage_key: { type: string }
         settings:
           type: object

@@ -5,11 +5,11 @@ import {
   ReactFlow, ReactFlowProvider, Background, Controls, MiniMap, MarkerType, useReactFlow,
   type Connection, type Edge, type EdgeChangeset, type NodeChangeset,
 } from '@xyflow/react'
-import { AlertTriangle, ArrowLeft, CheckCircle2, CopyPlus, Download, FlaskConical, Rocket, Save, Settings2, Trash2, Archive, ArchiveRestore } from 'lucide-react'
+import { AlertTriangle, ArrowLeft, CheckCircle2, CopyPlus, Download, FlaskConical, Rocket, Save, Settings2, Trash2, Archive, ArchiveRestore, Pencil, RotateCcw, X } from 'lucide-react'
 import { toast } from 'sonner'
 import { api } from '@/lib/api'
 import { useAuth } from '@/lib/auth'
-import type { Issue, Stage, Transition, WorkflowVersion } from '@/lib/types'
+import type { Issue, Stage, Transition, VersionRevision, WorkflowVersion } from '@/lib/types'
 import { download, pretty, tryParse } from '@/lib/utils'
 import { Badge, Button, Dialog, Field, Input, Select, Spinner, Textarea } from '@/components/ui'
 import { StageIcon, StatusBadge, stageMeta } from '@/components/common'
@@ -50,16 +50,21 @@ function BuilderInner() {
   const [settingsOpen, setSettingsOpen] = useState(false)
   const [busy, setBusy] = useState('')
   const [lastOutputs, setLastOutputsState] = useState<Record<string, Record<string, unknown>>>({})
+  // live edit: change a published/archived version in place, without a draft
+  const [liveEdit, setLiveEdit] = useState(false)
+  const [liveSaveOpen, setLiveSaveOpen] = useState(false)
+  const [historyOpen, setHistoryOpen] = useState(false)
 
   useEffect(() => {
     if (loaded) {
       setDraft(structuredClone(loaded))
       setDirty(false)
       setIssues([])
+      setLiveEdit(false)
     }
   }, [loaded])
 
-  const ro = !isAdmin || draft?.status !== 'draft'
+  const ro = !isAdmin || (draft?.status !== 'draft' && !liveEdit)
   const update = useCallback((fn: (d: WorkflowVersion) => WorkflowVersion) => {
     setDraft((d) => (d ? fn(d) : d))
     setDirty(true)
@@ -240,8 +245,58 @@ function BuilderInner() {
     qc.invalidateQueries({ queryKey: ['versions', id] })
     qc.invalidateQueries({ queryKey: ['version', draft.id] })
   }
+  function startLiveEdit() {
+    setLiveEdit(true)
+    toast.info(`Editing v${draft?.version} live. Nothing changes until you click "Save live"`)
+  }
+  function discardLive() {
+    if (dirty && !confirmAction('Discard your live changes?')) return
+    if (loaded) setDraft(structuredClone(loaded))
+    setDirty(false)
+    setIssues([])
+    setLiveEdit(false)
+  }
+  async function saveLive(note: string) {
+    if (!draft) return
+    setBusy('live')
+    try {
+      const r = await api.saveVersionLive(draft.id, draft, draft.revision, note)
+      setDraft(r.version)
+      setIssues(r.issues)
+      setDirty(false)
+      setLiveEdit(false)
+      setLiveSaveOpen(false)
+      qc.setQueryData(['version', draft.id], r.version)
+      qc.invalidateQueries({ queryKey: ['revisions', draft.id] })
+      toast.success(`v${r.version.version} updated live (revision ${r.version.revision}). ` +
+        (r.active_orders ? `${r.active_orders} running order(s) use it from their next stage.` : 'New orders use it immediately.'))
+    } catch (e: any) {
+      if (e.body?.issues) setIssues(e.body.issues)
+      toast.error(e.message)
+    } finally {
+      setBusy('')
+    }
+  }
+  async function loadRevision(rev: number) {
+    if (!draft) return
+    try {
+      const r = await api.versionRevision(draft.id, rev)
+      if (!r.definition) return
+      const d = r.definition
+      update((cur) => ({ ...cur, start_stage_key: d.start_stage_key, settings: d.settings, changelog: d.changelog, stages: d.stages ?? [], transitions: d.transitions ?? [] }))
+      setLiveEdit(true)
+      setHistoryOpen(false)
+      toast.info(`Revision ${rev} loaded into the editor. Review it, then "Save live" to roll back`)
+    } catch (e: any) {
+      toast.error(e.message)
+    }
+  }
   async function testRun() {
     if (!draft || !wf) return
+    if (liveEdit && dirty) {
+      toast.error('Save or discard your live changes before a test run')
+      return
+    }
     if (dirty && !(await save(true))) return
     try {
       const r = await api.initiate({ workflow_key: wf.key, version: draft.version, payload: draft.settings.sample_payload ?? {}, allow_draft: draft.status === 'draft', metadata: { test_run: true } })
@@ -276,6 +331,12 @@ function BuilderInner() {
           {versions?.map((v) => <option key={v.id} value={v.id}>v{v.version} · {v.status}</option>)}
         </Select>
         <StatusBadge status={draft.status} />
+        {draft.status !== 'draft' && draft.revision > 1 && (
+          <span title={`Edited live${draft.edited_by ? ` by ${draft.edited_by}` : ''}${draft.edited_at ? ` on ${new Date(draft.edited_at).toLocaleString()}` : ''}`}>
+            <Badge tone="violet">rev {draft.revision}</Badge>
+          </span>
+        )}
+        {liveEdit && <Badge tone="amber">live edit</Badge>}
         {dirty && <Badge tone="amber">unsaved</Badge>}
         <div className="ml-auto flex flex-wrap items-center gap-1.5">
           {isAdmin && <Button size="sm" variant="outline" onClick={() => setSettingsOpen(true)}><Settings2 className="h-3.5 w-3.5" />Settings</Button>}
@@ -288,12 +349,29 @@ function BuilderInner() {
           )}
           {isAdmin && draft.status !== 'archived' && <Button size="sm" variant="outline" onClick={testRun} title="Start an order with the sample payload"><FlaskConical className="h-3.5 w-3.5" />Test run</Button>}
           {isAdmin && <Button size="sm" variant="ghost" onClick={exportJson} title="Export JSON"><Download className="h-3.5 w-3.5" /></Button>}
-          {isAdmin && draft.status === 'published' && <Button size="sm" variant="ghost" onClick={archive} title="Archive version (stops new orders on it; running orders finish)"><Archive className="h-3.5 w-3.5" /></Button>}
-          {isAdmin && draft.status === 'archived' && <Button size="sm" variant="outline" onClick={restore} title="Publish this version again so it can start new orders"><ArchiveRestore className="h-3.5 w-3.5" />Restore</Button>}
-          {isAdmin && draft.status !== 'draft' && !wf.draft_version_id && <Button size="sm" variant="primary" onClick={newDraft}><CopyPlus className="h-3.5 w-3.5" />Edit as new version</Button>}
+          {isAdmin && draft.status !== 'draft' && <Button size="sm" variant="ghost" onClick={() => setHistoryOpen(true)} title="Live edit history"><RotateCcw className="h-3.5 w-3.5" /></Button>}
+          {isAdmin && !liveEdit && draft.status === 'published' && <Button size="sm" variant="ghost" onClick={archive} title="Archive version (stops new orders on it; running orders finish)"><Archive className="h-3.5 w-3.5" /></Button>}
+          {isAdmin && !liveEdit && draft.status === 'archived' && <Button size="sm" variant="outline" onClick={restore} title="Publish this version again so it can start new orders"><ArchiveRestore className="h-3.5 w-3.5" />Restore</Button>}
+          {isAdmin && !liveEdit && draft.status !== 'draft' && <Button size="sm" variant="outline" onClick={startLiveEdit} title="Change this version in place, without creating a draft"><Pencil className="h-3.5 w-3.5" />Edit live</Button>}
+          {isAdmin && liveEdit && <Button size="sm" variant="ghost" onClick={discardLive}><X className="h-3.5 w-3.5" />Discard</Button>}
+          {isAdmin && liveEdit && <Button size="sm" variant="primary" disabled={!dirty} onClick={() => setLiveSaveOpen(true)}><Save className="h-3.5 w-3.5" />Save live</Button>}
+          {isAdmin && !liveEdit && draft.status !== 'draft' && !wf.draft_version_id && <Button size="sm" variant="primary" onClick={newDraft}><CopyPlus className="h-3.5 w-3.5" />Edit as new version</Button>}
           {isAdmin && draft.status === 'draft' && <Button size="sm" variant="primary" loading={busy === 'publish'} onClick={publish}><Rocket className="h-3.5 w-3.5" />Publish</Button>}
         </div>
       </div>
+
+      {liveEdit && (
+        <div className="flex items-center gap-2 border-b border-amber-200 bg-amber-50 px-4 py-1.5 text-xs text-amber-900">
+          <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+          <span>
+            Editing <b>published v{draft.version}</b> in place. When you save, new orders
+            {draft.active_orders ? <> and the <b>{draft.active_orders} running order(s)</b> on this version</> : null} use the change from their next stage.
+            The previous definition is kept in the history so you can roll back.
+          </span>
+        </div>
+      )}
+      <LiveSaveDialog open={liveSaveOpen} draft={draft} busy={busy === 'live'} onClose={() => setLiveSaveOpen(false)} onSave={saveLive} />
+      {historyOpen && <HistoryDialog draft={draft} onClose={() => setHistoryOpen(false)} onLoad={loadRevision} />}
 
       <div className="relative flex min-h-0 flex-1">
         {/* palette */}
@@ -486,6 +564,59 @@ function SettingsDialog({ draft, wf, ro, onClose, onApply, onWorkflowSaved }: {
           </Field>
           {!parsed.ok && <div className="mt-1 text-[11px] text-rose-600">{parsed.error}</div>}
         </div>
+      </div>
+    </Dialog>
+  )
+}
+
+function LiveSaveDialog({ open, draft, busy, onClose, onSave }: { open: boolean; draft: WorkflowVersion; busy: boolean; onClose: () => void; onSave: (note: string) => void }) {
+  const [note, setNote] = useState('')
+  useEffect(() => { if (open) setNote('') }, [open])
+  return (
+    <Dialog open={open} onClose={onClose} title={`Save live changes to v${draft.version}`}
+      footer={<>
+        <Button variant="ghost" onClick={onClose}>Cancel</Button>
+        <Button variant="primary" loading={busy} onClick={() => onSave(note)}><Save className="h-3.5 w-3.5" />Save live (revision {draft.revision + 1})</Button>
+      </>}>
+      <div className="space-y-3 text-sm text-slate-700">
+        <p>This changes the published version in place. No draft or new version number is created.</p>
+        <ul className="list-disc space-y-1 pl-5 text-xs text-slate-600">
+          <li>New orders use the change immediately.</li>
+          <li>{draft.active_orders
+            ? <><b>{draft.active_orders} running order(s)</b> on v{draft.version} use it from their next stage. Stages they are on cannot be removed or change type.</>
+            : <>No orders are running on this version right now.</>}</li>
+          <li>The server refuses the change if the workflow has validation errors.</li>
+          <li>The current definition (revision {draft.revision}) is kept in the history.</li>
+        </ul>
+        <Field label="What changed and why" hint="shown in the history and in the running orders' audit trail">
+          <Input value={note} onChange={(e) => setNote(e.target.value)} placeholder="e.g. fix privileges endpoint URL" />
+        </Field>
+      </div>
+    </Dialog>
+  )
+}
+
+function HistoryDialog({ draft, onClose, onLoad }: { draft: WorkflowVersion; onClose: () => void; onLoad: (rev: number) => void }) {
+  const { data, isLoading } = useQuery({ queryKey: ['revisions', draft.id], queryFn: () => api.versionRevisions(draft.id) })
+  return (
+    <Dialog open onClose={onClose} title={`Live edit history · v${draft.version}`} wide>
+      <div className="space-y-2 text-sm">
+        <div className="rounded-md border border-slate-200 px-3 py-2">
+          <div className="font-medium">Revision {draft.revision} <span className="text-xs font-normal text-slate-500">(current)</span></div>
+          <div className="text-xs text-slate-500">{draft.edited_at ? `edited by ${draft.edited_by ?? '?'} · ${new Date(draft.edited_at).toLocaleString()}` : 'as published'}</div>
+        </div>
+        {isLoading && <Spinner />}
+        {!isLoading && !data?.length && <p className="text-xs text-slate-500">No live edits yet. Revision 1 is the version as published.</p>}
+        {data?.map((r: VersionRevision) => (
+          <div key={r.id} className="flex items-start justify-between gap-3 rounded-md border border-slate-200 px-3 py-2">
+            <div className="min-w-0">
+              <div className="font-medium">Revision {r.revision}</div>
+              <div className="text-xs text-slate-500">replaced by {r.replaced_by} · {new Date(r.replaced_at).toLocaleString()}</div>
+              {r.note && <div className="mt-0.5 text-xs text-slate-700">“{r.note}” <span className="text-slate-400">(note of the edit that replaced it)</span></div>}
+            </div>
+            <Button size="sm" variant="outline" onClick={() => onLoad(r.revision)} title="Load this definition into the editor (then Save live to roll back)"><RotateCcw className="h-3.5 w-3.5" />Load</Button>
+          </div>
+        ))}
       </div>
     </Dialog>
   )

@@ -77,12 +77,31 @@ curl -X POST http://localhost:8080/api/v1/orders/initiate \
   -d '{"workflow_key":"order_fulfillment","payload":{...}}'
 ```
 
-For testing a user token (the realm enables the direct grant on `pms-ui`):
+For a user token, for example an approver deciding from their own app, use the `pms-portal` client. Tokens from `pms-ui` are reserved for the admin console (see below):
 
 ```bash
 curl -s -X POST http://localhost:8180/realms/pms/protocol/openid-connect/token \
-  -d grant_type=password -d client_id=pms-ui -d username=approver -d password=approver123
+  -d grant_type=password -d client_id=pms-portal -d username=approver -d password=approver123
 ```
+
+## Admin-only console
+
+The UI is for system administrators. Orders are created, fetched, filtered and retried by integrating systems through the API.
+
+| Who | Keycloak client | Can use |
+|---|---|---|
+| System administrators | `pms-ui` (browser login) | the console and the whole API |
+| Integrating systems | `pms-api` (client credentials) or one client per partner | the API, per role (`api_client`, `operator`, ...) |
+| Users acting through another app | `pms-portal` (or that app's own client) | the API, per role (e.g. approvals) |
+
+How it's enforced:
+* **On the server.** A token whose `azp` is `KEYCLOAK_CLIENT_ID` (`pms-ui`) must hold one of `UI_ALLOWED_ROLES` (default `workflow_admin`). Otherwise every endpoint except `/me` answers 403. Hiding UI elements is not what protects anything.
+* **In the UI.** It shows an "Access restricted" page with a sign-out button.
+* **To let more people in:** for example, so approvers decide in the console, set `UI_ALLOWED_ROLES=workflow_admin,approver`.
+
+Existing Keycloak volumes don't re-import the realm. `./scripts/keycloak-sync-personas.sh` also creates the `pms-portal` client.
+
+Without Keycloak (`KEYCLOAK_ENABLED=false`) there is **no login at all**, and everyone is the dev admin. Use that only on your machine.
 
 ## 5. Using your own Keycloak or IdP
 

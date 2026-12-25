@@ -347,7 +347,7 @@ func (e *Engine) Skip(ctx context.Context, orderID string, req SkipRequest, acto
 			output = map[string]any{}
 		}
 		exec := &domain.StageExecution{OrderID: o.ID, StageKey: stage.Key, StageName: stage.Name, StageType: stage.Type, Attempt: 1,
-			RunSeq: o.RunSeq + 1, Status: domain.ExecSkipped, Actor: actor}
+			RunSeq: o.RunSeq + 1, Status: domain.ExecSkipped, Actor: actor, VersionRevision: &v.Revision}
 		if err := e.Store.InsertExecution(ctx, tx, exec, ""); err != nil {
 			return err
 		}

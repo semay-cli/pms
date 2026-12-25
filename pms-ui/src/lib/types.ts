@@ -66,8 +66,25 @@ export interface WorkflowVersion {
   updated_at: string
   published_by?: string
   published_at?: string
+  /** live edits of a published version: 1 = as published */
+  revision: number
+  edited_by?: string
+  edited_at?: string
+  /** unfinished orders running on this version (published/archived only) */
+  active_orders?: number
   stages: Stage[]
   transitions: Transition[]
+}
+
+/** Snapshot of a published version's definition before a live edit replaced it. */
+export interface VersionRevision {
+  id: string
+  version_id: string
+  revision: number
+  replaced_by: string
+  note: string
+  replaced_at: string
+  definition?: Pick<WorkflowVersion, 'start_stage_key' | 'settings' | 'changelog' | 'stages' | 'transitions'>
 }
 
 export interface Workflow {
@@ -221,6 +238,8 @@ export interface Principal {
   email: string
   name: string
   roles: string[]
+  /** OAuth client the token was issued to (pms-ui for the UI) */
+  client?: string
 }
 
 export interface StageTypeInfo {

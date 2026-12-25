@@ -79,6 +79,9 @@ type KeycloakConfig struct {
 	ClientID     string // frontend (public) client id
 	ClientSecret string
 	Audience     string // optional "aud" to enforce
+	// UIRoles: tokens issued to the UI client (ClientID) need one of these
+	// roles; everyone else may only call the API with their own client.
+	UIRoles []string
 }
 
 func (k KeycloakConfig) Issuer() string {
@@ -126,6 +129,7 @@ func Load() Config {
 			ClientID:     get("KEYCLOAK_CLIENT_ID", "pms-ui"),
 			ClientSecret: get("KEYCLOAK_CLIENT_SECRET", ""),
 			Audience:     get("KEYCLOAK_AUDIENCE", ""),
+			UIRoles:      splitList(get("UI_ALLOWED_ROLES", "workflow_admin")),
 		},
 
 		DefaultHTTPTimeout: time.Duration(getInt("DEFAULT_HTTP_TIMEOUT_MS", 30000)) * time.Millisecond,

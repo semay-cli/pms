@@ -3,7 +3,7 @@
 // injects its dev principal.
 import type {
   ApprovalTask, Channel, Connection, Issue, Order, OrderEvent, Principal, StageExecution, StageRef, StageTypeInfo,
-  TestResult, Variable, Workflow, WorkflowVersion,
+  TestResult, Variable, VersionRevision, Workflow, WorkflowVersion,
 } from './types'
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''
@@ -52,6 +52,8 @@ export interface PublicConfig {
   broker: string
   app_env: string
   roles: string[]
+  /** roles that may use this UI when Keycloak is enabled */
+  ui_allowed_roles?: string[]
 }
 
 export const api = {
@@ -70,6 +72,11 @@ export const api = {
   createVersion: (wfId: string, fromVersionId?: string) => post<WorkflowVersion>(`/workflows/${wfId}/versions`, { from_version_id: fromVersionId }),
   version: (id: string) => get<WorkflowVersion>(`/versions/${id}`),
   saveVersion: (id: string, v: Partial<WorkflowVersion>) => put<{ version: WorkflowVersion; issues: Issue[] }>(`/versions/${id}`, v),
+  /** edit a published/archived version in place (no draft); running orders use it from their next stage */
+  saveVersionLive: (id: string, v: Partial<WorkflowVersion>, expectedRevision: number, note: string) =>
+    put<{ version: WorkflowVersion; issues: Issue[]; active_orders: number }>(`/versions/${id}/live`, { ...v, expected_revision: expectedRevision, note }),
+  versionRevisions: (id: string) => get<VersionRevision[]>(`/versions/${id}/revisions`),
+  versionRevision: (id: string, rev: number) => get<VersionRevision>(`/versions/${id}/revisions/${rev}`),
   validateVersion: (id: string) => post<{ issues: Issue[] }>(`/versions/${id}/validate`),
   publishVersion: (id: string) => post<{ version: WorkflowVersion; issues: Issue[] }>(`/versions/${id}/publish`),
   archiveVersion: (id: string) => post<void>(`/versions/${id}/archive`),

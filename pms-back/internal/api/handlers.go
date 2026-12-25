@@ -11,11 +11,13 @@ import (
 	"time"
 
 	"github.com/gofiber/fiber/v2"
+	"go.uber.org/zap"
 
 	"pms/internal/auth"
 	"pms/internal/domain"
 	"pms/internal/engine"
 	"pms/internal/executor"
+	"pms/internal/logging"
 	"pms/internal/mapping"
 	"pms/internal/rules"
 	"pms/internal/seed"
@@ -47,6 +49,7 @@ func (s *Server) publicConfig(c *fiber.Ctx) error {
 		"broker":           s.Cfg.Broker,
 		"app_env":          s.Cfg.AppEnv,
 		"roles":            []string{domain.RoleAdmin, domain.RoleApprover, domain.RoleOperator, domain.RoleAPIClient},
+		"ui_allowed_roles": kc.UIRoles,
 	})
 }
 
@@ -183,7 +186,74 @@ func (s *Server) getVersion(c *fiber.Ctx) error {
 	if err != nil {
 		return err
 	}
+	if v.Status != domain.VersionDraft {
+		if n, err := s.Store.ActiveOrderCount(c.Context(), v.ID); err == nil {
+			v.ActiveOrders = &n
+		}
+	}
 	return c.JSON(v)
+}
+
+// saveLiveVersion edits a published (or archived) version in place, without
+// creating a draft. New orders and unfinished orders use the new definition
+// from their next stage on. Body: the version definition plus optional
+// expected_revision (optimistic lock) and note.
+func (s *Server) saveLiveVersion(c *fiber.Ctx) error {
+	var body struct {
+		domain.WorkflowVersion
+		ExpectedRevision int    `json:"expected_revision"`
+		Note             string `json:"note"`
+	}
+	if err := json.Unmarshal(c.Body(), &body); err != nil {
+		return bad("invalid definition: " + err.Error())
+	}
+	cur, err := s.Store.GetVersion(c.Context(), nil, c.Params("versionId"))
+	if err != nil {
+		return err
+	}
+	if cur.Status == domain.VersionDraft {
+		return fiber.NewError(fiber.StatusConflict, "this version is a draft; save it with PUT /versions/{id} (live edit is for published versions)")
+	}
+	def := &body.WorkflowVersion
+	issues := s.Engine.Validate(def)
+	for _, i := range issues {
+		if i.Level == "error" {
+			return c.Status(fiber.StatusUnprocessableEntity).JSON(fiber.Map{
+				"error": "live edit refused: the workflow has validation errors (a published version must stay runnable)", "status": 422, "issues": issues})
+		}
+	}
+	res, err := s.Store.SaveLiveDefinition(c.Context(), c.Params("versionId"), def, body.ExpectedRevision, actor(c), strings.TrimSpace(body.Note))
+	if err != nil {
+		return err
+	}
+	logging.From(c.Context(), s.Log).Info("workflow version edited live",
+		zap.String("version_id", res.Version.ID), zap.String("workflow", res.Version.WorkflowKey), zap.Int("version", res.Version.Version),
+		zap.Int("revision", res.Version.Revision), zap.Int("active_orders", res.ActiveOrders), zap.String("by", actor(c)))
+	res.Version.ActiveOrders = &res.ActiveOrders
+	return c.JSON(fiber.Map{"version": res.Version, "issues": issues, "active_orders": res.ActiveOrders})
+}
+
+func (s *Server) listVersionRevisions(c *fiber.Ctx) error {
+	if _, err := s.Store.GetVersion(c.Context(), nil, c.Params("versionId")); err != nil {
+		return err
+	}
+	revs, err := s.Store.ListVersionRevisions(c.Context(), c.Params("versionId"))
+	if err != nil {
+		return err
+	}
+	return c.JSON(revs)
+}
+
+func (s *Server) getVersionRevision(c *fiber.Ctx) error {
+	n, err := c.ParamsInt("revision")
+	if err != nil || n < 1 {
+		return bad("revision must be a positive number")
+	}
+	r, err := s.Store.GetVersionRevision(c.Context(), c.Params("versionId"), n)
+	if err != nil {
+		return err
+	}
+	return c.JSON(r)
 }
 
 func (s *Server) saveVersion(c *fiber.Ctx) error {

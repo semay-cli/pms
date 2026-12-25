@@ -104,13 +104,13 @@ func (s *Store) DeleteWorkflow(ctx context.Context, id string) error {
 // ------------------------------------------------------------------- versions
 
 const verCols = `v.id, v.workflow_id, w.key, v.version, v.status, v.start_stage_key, v.settings, v.changelog,
-	v.created_by, v.created_at, v.updated_at, v.published_by, v.published_at`
+	v.created_by, v.created_at, v.updated_at, v.published_by, v.published_at, v.revision, v.edited_by, v.edited_at`
 
 func scanVersion(row pgx.Row) (*domain.WorkflowVersion, error) {
 	var v domain.WorkflowVersion
 	var settings []byte
 	err := row.Scan(&v.ID, &v.WorkflowID, &v.WorkflowKey, &v.Version, &v.Status, &v.StartStageKey, &settings, &v.Changelog,
-		&v.CreatedBy, &v.CreatedAt, &v.UpdatedAt, &v.PublishedBy, &v.PublishedAt)
+		&v.CreatedBy, &v.CreatedAt, &v.UpdatedAt, &v.PublishedBy, &v.PublishedAt, &v.Revision, &v.EditedBy, &v.EditedAt)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -314,7 +314,7 @@ func (s *Store) SaveDefinition(ctx context.Context, versionID string, def *domai
 			return notFound(err)
 		}
 		if status != domain.VersionDraft {
-			return fmt.Errorf("%w: only draft versions can be edited (this one is %s); create a new version", ErrConflict, status)
+			return fmt.Errorf("%w: only draft versions can be saved here (this one is %s); create a new version, or edit it live with PUT /versions/{id}/live", ErrConflict, status)
 		}
 		settings, _ := json.Marshal(def.Settings)
 		if _, err := tx.Exec(ctx, `UPDATE workflow_versions SET start_stage_key=$2, settings=$3, changelog=$4, updated_at=now() WHERE id=$1`,

@@ -191,13 +191,13 @@ func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 // ------------------------------------------------------------------ executions
 
 const execCols = `id, order_id, stage_key, stage_name, stage_type, attempt, run_seq, status, outcome, input, resolved_request,
-	raw_response, output, error, is_compensation, actor, started_at, finished_at, duration_ms`
+	raw_response, output, error, is_compensation, actor, started_at, finished_at, duration_ms, version_revision`
 
 func scanExec(row pgx.Row) (*domain.StageExecution, error) {
 	var e domain.StageExecution
 	var input, req, resp, out []byte
 	err := row.Scan(&e.ID, &e.OrderID, &e.StageKey, &e.StageName, &e.StageType, &e.Attempt, &e.RunSeq, &e.Status, &e.Outcome,
-		&input, &req, &resp, &out, &e.Error, &e.IsCompensation, &e.Actor, &e.StartedAt, &e.FinishedAt, &e.DurationMS)
+		&input, &req, &resp, &out, &e.Error, &e.IsCompensation, &e.Actor, &e.StartedAt, &e.FinishedAt, &e.DurationMS, &e.VersionRevision)
 	if err != nil {
 		return nil, notFound(err)
 	}
@@ -220,8 +220,8 @@ func (s *Store) InsertExecution(ctx context.Context, q Querier, e *domain.StageE
 		trig = triggerMsgID
 	}
 	err := q.QueryRow(ctx, `INSERT INTO stage_executions(order_id, stage_key, stage_name, stage_type, attempt, run_seq, trigger_msg_id,
-		status, is_compensation, actor) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id, started_at`,
-		e.OrderID, e.StageKey, e.StageName, e.StageType, e.Attempt, e.RunSeq, trig, e.Status, e.IsCompensation, e.Actor).Scan(&e.ID, &e.StartedAt)
+		status, is_compensation, actor, version_revision) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, started_at`,
+		e.OrderID, e.StageKey, e.StageName, e.StageType, e.Attempt, e.RunSeq, trig, e.Status, e.IsCompensation, e.Actor, e.VersionRevision).Scan(&e.ID, &e.StartedAt)
 	if err != nil && isUniqueViolation(err) {
 		return ErrConflict
 	}

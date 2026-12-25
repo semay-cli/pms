@@ -54,7 +54,13 @@ when a status or route changed. If a change is intentional, update `expect` in `
 
 ## 4. Invariants — do not break
 
-1. **Published versions are immutable.** `store.SaveDefinition` only accepts drafts, and the engine caches published versions by id. Never mutate a published version in place; create a new version.
+1. **Published versions change only through a live edit.** `store.SaveDefinition` only accepts drafts. The one way to change a published or archived version is `store.SaveLiveDefinition` (`PUT /versions/:id/live`), which:
+   * validates the graph;
+   * refuses to remove or retype stages that unfinished orders are on;
+   * snapshots the old definition into `workflow_version_revisions`;
+   * bumps `workflow_versions.revision`.
+
+   The engine's version cache is revalidated by `revision` (`Engine.Version`). Code that writes a version's graph must go through one of these two functions; never update `stages`/`transitions` of a non-draft directly.
 2. **State before messages.** Engine code fills an `outbox` inside a DB transaction and calls `flush` only after commit. Never publish inside a transaction or before commit.
 3. **Idempotent consumption.** Every claim inserts `stage_executions.trigger_msg_id` (unique). Keep new message types fenced the same way, or naturally idempotent.
 4. **run_seq fencing.** Operations that change the order's path (retry, cancel, skip) bump `orders.run_seq`. Messages carry `run_seq` and stale ones are dropped. New operations must do the same.

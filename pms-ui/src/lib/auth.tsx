@@ -112,5 +112,26 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   if (!principal) {
     return <div className="flex h-full items-center justify-center text-sm text-slate-500">Loading workspace…</div>
   }
+  // The UI is for system administrators. The backend enforces the same rule
+  // (tokens of the UI client without an allowed role get 403); this screen
+  // explains it instead of showing a broken workspace.
+  const allowed = config?.ui_allowed_roles?.length ? config.ui_allowed_roles : ['workflow_admin']
+  if (config?.keycloak_enabled && !allowed.some((r) => principal.roles.includes(r)) && !principal.roles.includes('workflow_admin')) {
+    return (
+      <div className="flex h-full items-center justify-center p-8">
+        <div className="max-w-md rounded-xl border border-slate-200 bg-white p-6 shadow-sm">
+          <h1 className="text-lg font-semibold text-slate-900">Access restricted</h1>
+          <p className="mt-2 text-sm text-slate-600">
+            You are signed in as <span className="font-medium">{principal.name || principal.username}</span>, but this console is only
+            for system administrators ({allowed.join(', ')}).
+          </p>
+          <p className="mt-2 text-sm text-slate-600">
+            Orders are created, tracked and retried by integrating systems through the API. Ask an administrator if you need access.
+          </p>
+          <button className="mt-4 rounded-md bg-slate-900 px-3 py-1.5 text-sm text-white" onClick={() => value.logout()}>Sign out</button>
+        </div>
+      </div>
+    )
+  }
   return <Ctx.Provider value={value}>{children}</Ctx.Provider>
 }

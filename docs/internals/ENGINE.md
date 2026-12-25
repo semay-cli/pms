@@ -67,7 +67,7 @@ type Engine struct {
 
 Two more guarantees:
 * **Idempotent consumption.** tx1 inserts `stage_executions.trigger_msg_id = msg.ID`, which is unique, so a redelivered copy of the same message conflicts and is dropped.
-* **Immutable versions.** Published versions are cached forever by id (`Engine.Version`), and an order always runs the version it started on.
+* **Versions.** An order always runs the version it started on. Published versions are cached by id (`Engine.Version`). Each lookup compares the cached `revision` with the database (one cheap query), so a **live edit** (`PUT /versions/:id/live`) reaches running orders at their next stage, on every server instance. Each execution stores the `version_revision` it ran with.
 
 ---
 

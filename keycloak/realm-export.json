@@ -62,6 +62,18 @@
       "standardFlowEnabled": false,
       "directAccessGrantsEnabled": false,
       "serviceAccountsEnabled": true
+    },
+    {
+      "clientId": "pms-portal",
+      "name": "Integration portal (user tokens)",
+      "description": "For integrating apps that call the PMS API on behalf of a signed-in user (e.g. approvers deciding from their own app). Not allowed into the admin UI. Also used by the fixtures CLI.",
+      "enabled": true,
+      "publicClient": true,
+      "protocol": "openid-connect",
+      "standardFlowEnabled": false,
+      "directAccessGrantsEnabled": true,
+      "implicitFlowEnabled": false,
+      "serviceAccountsEnabled": false
     }
   ],
   "users": [

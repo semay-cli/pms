@@ -93,8 +93,26 @@ type WorkflowVersion struct {
 	UpdatedAt     time.Time       `json:"updated_at"`
 	PublishedBy   *string         `json:"published_by,omitempty"`
 	PublishedAt   *time.Time      `json:"published_at,omitempty"`
-	Stages        []Stage         `json:"stages"`
-	Transitions   []Transition    `json:"transitions"`
+	// Revision counts live edits of a published version (1 = as published).
+	Revision int        `json:"revision"`
+	EditedBy *string    `json:"edited_by,omitempty"`
+	EditedAt *time.Time `json:"edited_at,omitempty"`
+	// ActiveOrders is filled by the API (orders on this version that have not finished).
+	ActiveOrders *int         `json:"active_orders,omitempty"`
+	Stages       []Stage      `json:"stages"`
+	Transitions  []Transition `json:"transitions"`
+}
+
+// VersionRevision is a snapshot of a published version's definition taken
+// before a live edit replaced it.
+type VersionRevision struct {
+	ID         string           `json:"id"`
+	VersionID  string           `json:"version_id"`
+	Revision   int              `json:"revision"`
+	ReplacedBy string           `json:"replaced_by"`
+	Note       string           `json:"note"`
+	ReplacedAt time.Time        `json:"replaced_at"`
+	Definition *WorkflowVersion `json:"definition,omitempty"`
 }
 
 type VersionSettings struct {
@@ -262,6 +280,7 @@ type StageExecution struct {
 	StageType       string          `json:"stage_type"`
 	Attempt         int             `json:"attempt"`
 	RunSeq          int             `json:"run_seq"`
+	VersionRevision *int            `json:"version_revision,omitempty"` // definition revision it ran with (live edits)
 	Status          string          `json:"status"`
 	Outcome         string          `json:"outcome"`
 	Input           json.RawMessage `json:"input,omitempty"`
@@ -394,6 +413,9 @@ type Principal struct {
 	Email    string   `json:"email"`
 	Name     string   `json:"name"`
 	Roles    []string `json:"roles"`
+	// Client is the OAuth client the token was issued to (azp): pms-ui for
+	// people using the UI, pms-api or a partner client for integrating systems.
+	Client string `json:"client,omitempty"`
 }
 
 const (
