@@ -46,7 +46,7 @@ The seeded `mock_lookup` connection points at the `mock_lookup` schema. Tick *Re
 
 ## 3. Add stages
 
-Drag stage types from the left palette onto the canvas. Click a stage to open its drawer:
+Drag stage types from the left palette onto the canvas. Click a stage to open its drawer. Drag the drawer's left edge to make it wider or narrower; double-click the edge to reset it. The width is remembered.
 
 | Tab | Purpose |
 |---|---|
@@ -66,6 +66,14 @@ Drag stage types from the left palette onto the canvas. Click a stage to open it
   { "order_id": "{{order.order_id}}", "items": "{{order.items}}" }
   ```
   `"{{order.items}}"` as a whole value inserts the real array, not a string.
+* To send only some fields of each item, or items from an earlier response or database rows, click **Build list** under the body:
+  1. Enter the field name (`items`).
+  2. Pick the source list. Lists found in the sample data are offered as chips.
+  3. Click the item fields to keep, and rename them if needed.
+  4. Optionally keep only some items (for example `status = ACTIVE`).
+
+  The dialog shows the resulting array against the sample data and writes a `$map` directive into the body. Click the
+  `items ← …` chip later to edit it. TECHNICAL.md §5 covers the syntax, including `{{#each}}` for SOAP/XML.
 * Click the **{ }** button next to any field to open the **variable picker**. It lists the payload fields, every upstream
   stage's outputs, `meta.*`, `vars.*` and helper functions. Click one to insert it.
 

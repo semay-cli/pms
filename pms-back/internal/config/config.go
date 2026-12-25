@@ -15,6 +15,8 @@ import (
 type Config struct {
 	AppEnv   string
 	HTTPAddr string
+	// UIDir: built UI (pms-ui/dist) served as a single-page app by this server; empty = API only
+	UIDir string
 	// Mode selects which roles this process plays: "all" (API + worker),
 	// "api" (HTTP only) or "worker" (queue consumer only).
 	Mode string
@@ -109,6 +111,7 @@ func Load() Config {
 	return Config{
 		AppEnv:   get("APP_ENV", "development"),
 		HTTPAddr: get("HTTP_ADDR", ":8080"),
+		UIDir:    get("UI_DIR", ""),
 		Mode:     get("APP_MODE", "all"),
 
 		DatabaseURL:   get("DATABASE_URL", "host=localhost user=bushu password=default@123 dbname=pms port=5432 sslmode=disable"),

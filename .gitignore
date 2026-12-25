@@ -6,3 +6,6 @@ pms-ui/dist/
 
 # server log files (LOG_OUTPUT=file)
 logs/
+
+# production bundle (scripts/build-prod.sh)
+/build/

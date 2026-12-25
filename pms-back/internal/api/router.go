@@ -145,6 +145,7 @@ func (s *Server) App() *fiber.App {
 	v1.Post("/admin/dlq/replay", admin, s.replayDLQ)
 	v1.Post("/admin/seed", admin, s.seedDemo)
 
+	s.mountUI(app) // last: SPA fallback for every non-API GET
 	return app
 }
 

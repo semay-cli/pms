@@ -180,6 +180,44 @@ Paths with wildcards or filters go through JSONPath (ojg): `steps.inv.response.i
 
 Filters: `default:x`, `json`, `string`, `number`, `int`, `bool`, `upper`, `lower`, `trim`, `urlencode`, `base64`, `base64decode`, `length`, `join:sep`, `first`, `last`, `xml`.
 
+List and comparison filters:
+* `where:"status=ACTIVE"`, `where:"status!=DONE"` and `where:active` (truthy) keep matching items.
+* `pluck:"a.b"` takes a field from every item.
+* `sum`, `min` and `max` aggregate numbers.
+* `unique`, `flatten`, `compact`, `keys` and `values` reshape lists and objects.
+* `eq:v`, `ne:v`, `gt:n`, `gte:n`, `lt:n`, `lte:n`, `contains:v` and `not` return booleans.
+
+Example: `{{steps.rows.response.rows | where:"status=ACTIVE" | pluck:qty | sum}}`.
+
+### Building lists from lists
+
+Use this to turn database rows, an array in an earlier response, or the order's items into a new array for the next request.
+
+**JSON bodies and mappings** use the `$map` directive, an object that the resolver replaces with the built array, keeping native types. It works anywhere a JSON template or KV mapping value is resolved: REST JSON body, body_mapping value, map stage, input mappings.
+
+```json
+"items": {
+  "$map":   "steps.get_rows.response.rows",
+  "$as":    "row",
+  "$where": "{{row.qty | gt:0}}",
+  "$to":    { "sku": "{{row.sku}}", "qty": "{{row.qty | int}}", "line": "{{loop.number}}" }
+}
+```
+
+* **`$map`:** the list, as a path or a template.
+* **`$as`:** the item name; the default is `item`.
+* **`$where`:** optional; keeps the items for which it is truthy.
+* **`$to`:** the shape of each new item: an object, a single template, or omitted to keep the item unchanged.
+* **Inputs that aren't lists:** a single object becomes a one-item list (XML→JSON turns a single repeated element into an object), and a missing path becomes `[]`.
+* **Nesting:** directives nest, and outer variables stay visible.
+* **`loop.*`:** `loop.index`, `loop.number`, `loop.count`, `loop.first` and `loop.last` describe the filtered list.
+
+**Text bodies (raw, SOAP/XML)** use a block: `{{#each steps.get_rows.response.rows as row sep=","}}<Item sku="{{row.sku}}"/>{{/each}}`. Blocks nest and escape like the rest of the template.
+
+**Output is not re-evaluated:** resolved values are never scanned again, so data containing `{{…}}` stays data.
+
+**In the builder,** the **Build list** button under a JSON body, a key-value body or a map stage generates the directive from a dialog: pick the list, choose or rename fields, add a filter. A live preview shows the result against the sample data.
+
 ### Mappings & extractors
 
 * **KV mappings**, used for query/headers/form/body_mapping/metadata/display fields: `key → expression`. The expression is either a template or a bare path. Dotted keys (`customer.id`) build nested objects.
@@ -407,6 +445,7 @@ Other measures: secret variables are write-only through the API and masked in st
 | `KEYCLOAK_REALM` / `KEYCLOAK_CLIENT_ID` / `KEYCLOAK_CLIENT_SECRET` / `KEYCLOAK_AUDIENCE` | pms / pms-ui / – / – | |
 | `UI_LOGIN` | `form` | `form`: the UI's own sign-in page; the backend checks the credentials with Keycloak (`/auth/login`, `/auth/refresh`, `/auth/logout`). `redirect`: Keycloak's login page (OIDC + PKCE). |
 | `AUTH_COOKIE_SECURE` | `false` | Marks the session cookie `Secure`. Set `true` behind HTTPS. |
+| `UI_DIR` | *(empty)* | Built UI directory (`pms-ui/dist`) to serve from the Go server as a single-page app: hashed `/assets/*` cached for a year, other paths fall back to `index.html`, `/api/*` untouched. The root `Dockerfile` sets it to `/srv/ui`. Empty = API only. |
 | `UI_ALLOWED_ROLES` | `workflow_admin` | Roles a token issued to `KEYCLOAK_CLIENT_ID` (the admin UI) needs; others get 403 except on `/me`. Integrating systems use their own client. |
 | `DEFAULT_HTTP_TIMEOUT_MS` | 30000 | per-call timeout when the stage has none |
 | `ALLOW_INTERNAL_SQL` | false | reserved flag (plumbed into executor deps, not enforced yet) |

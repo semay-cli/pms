@@ -68,6 +68,23 @@ docker compose --profile auth up --build
 Data persists in named volumes (`pgdata`, `rabbitdata`, `keycloakdata`) across `docker compose down`. Use `down -v` to wipe it. Host ports default to values that don't collide with a local Postgres or RabbitMQ
 (Postgres 55432, RabbitMQ 5673/15673). Change them in `.env`.
 
+
+## Production: one server for the API and the UI
+
+In production the Go server also serves the built UI as a single-page app, so there is no nginx or separate UI deployment.
+
+```bash
+docker build -t pms .                       # root Dockerfile: builds pms-ui/dist + pms-server into one image
+docker run -p 8080:8080 --env-file .env pms # UI at http://<host>:8080, API at /api/v1, Swagger at /api/docs
+# without Docker:
+./scripts/build-prod.sh                     # -> build/pms-server + build/ui
+cd build && UI_DIR=./ui APP_ENV=production ./pms-server
+```
+
+* **How it's served** (`UI_DIR`): files in the UI directory are served as they are. Vite's hashed `/assets/*` are cached for a year, and every other non-API path returns `index.html`, so deep links and `/auth/callback` work. Unknown `/api/*` paths still return JSON 404s.
+* **No CORS setup needed:** the UI calls `/api` on the same origin.
+* **Behind HTTPS:** set `AUTH_COOKIE_SECURE=true` so the sign-in cookie is only sent over HTTPS. Point `KEYCLOAK_URL` / `KEYCLOAK_PUBLIC_URL` at your Keycloak.
+* **Development is unchanged:** `./scripts/dev.sh` (Vite on :5173) and `docker compose` (nginx UI on :3000) still work as before.
 ## Troubleshooting Docker
 
 | Symptom | Fix |

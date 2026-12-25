@@ -1,6 +1,8 @@
 // Type specific configuration forms. Every text field that accepts data from
 // the order or upstream stages uses TemplateField / KVEditor (variable picker).
+import { useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
+import { toast } from 'sonner'
 import { Plus, Trash2 } from 'lucide-react'
 import type { KV, Stage } from '@/lib/types'
 import { api } from '@/lib/api'
@@ -8,6 +10,7 @@ import { Button, Field, Input, Select, Switch } from '@/components/ui'
 import { KVEditor, TemplateField } from '@/components/VariablePicker'
 import { RuleBuilder, emptyGroup } from '@/components/RuleBuilder'
 import { defaultConfig } from './defaults'
+import { BuildListButton, ListBuilderDialog, putDirective, topLevelDirectives, type MapDirective } from './ListBuilder'
 
 type FormProps = { stage: Stage; set: (patch: Record<string, any>) => void; ro: boolean }
 
@@ -68,7 +71,7 @@ export function RestForm({ stage, set, ro, configKey }: FormProps & { configKey?
           <Select value={c.method ?? 'GET'} disabled={ro} onChange={(e) => upd({ method: e.target.value })} className="h-8 w-28 font-mono text-xs">
             {['GET', 'POST', 'PUT', 'PATCH', 'DELETE'].map((m) => <option key={m}>{m}</option>)}
           </Select>
-          <TemplateField value={c.url ?? ''} disabled={ro} placeholder="{{vars.BASE_URL}}/api/resource/{{order.id}}" onChange={(v) => upd({ url: v })} className="flex-1" />
+          <TemplateField value={c.url ?? ''} disabled={ro} placeholder="{{vars.BASE_URL}}/api/resource/{{order.id}}" onChange={(v) => upd({ url: v })} className="min-w-0 flex-1" />
         </div>
       </Section>
       <Section title="Query parameters"><KVEditor rows={c.query ?? []} disabled={ro} onChange={(r) => upd({ query: r })} /></Section>
@@ -85,8 +88,15 @@ export function RestForm({ stage, set, ro, configKey }: FormProps & { configKey?
           <TemplateField multiline rows={10} value={c.body ?? ''} disabled={ro} onChange={(v) => upd({ body: v })}
             placeholder={'{\n  "customer_id": "{{order.customer.id}}",\n  "score": "{{steps.credit.output.score}}"\n}'} />
         )}
+        {c.body_mode === 'json' && <JsonBodyLists body={c.body ?? ''} ro={ro} onChange={(b) => upd({ body: b })} />}
+        {c.body_mode === 'raw' && (
+          <p className="text-[11px] text-slate-500">Repeat text per item: <code>{'{{#each steps.x.response.rows as row sep=","}}…{{row.id}}…{{/each}}'}</code></p>
+        )}
         {(c.body_mode === 'mapping' || c.body_mode === 'form') && (
-          <KVEditor rows={c.body_mapping ?? []} disabled={ro} keyLabel="Target field (nested: a.b[0].c)" valueLabel="Source (path / template / literal)" keyPlaceholder="customer.id" valuePlaceholder="order.customer.id" onChange={(r) => upd({ body_mapping: r })} />
+          <>
+            <KVEditor rows={c.body_mapping ?? []} disabled={ro} keyLabel="Target field (nested: a.b[0].c)" valueLabel="Source (path / template / literal)" keyPlaceholder="customer.id" valuePlaceholder="order.customer.id" onChange={(r) => upd({ body_mapping: r })} />
+            {c.body_mode === 'mapping' && <MappingLists rows={c.body_mapping ?? []} ro={ro} onChange={(r) => upd({ body_mapping: r })} />}
+          </>
         )}
       </Section>
       <Section title="Response handling">
@@ -250,6 +260,7 @@ export function AutomaticForm({ stage, set, ro }: FormProps) {
       {c.action === 'map' && (
         <Section title="Mapped fields" hint={`available as steps.${stage.key}.output.<field>`}>
           <KVEditor rows={c.mappings ?? []} disabled={ro} keyLabel="Output field" valueLabel="Source" keyPlaceholder="customer_id" valuePlaceholder="order.customer.id" onChange={(r) => set({ mappings: r })} />
+          <MappingLists rows={c.mappings ?? []} ro={ro} onChange={(r) => set({ mappings: r })} />
         </Section>
       )}
       {c.action === 'set_status' && (
@@ -279,4 +290,61 @@ export function ConfigForm(p: FormProps) {
     case 'automatic': return <AutomaticForm {...p} />
   }
   return <div className="text-xs text-slate-500">Custom stage type “{p.stage.type}”: edit its raw JSON config in the General tab.</div>
+}
+
+// ------------------------------------------------------------ list builder
+
+/** Under a JSON body: "Build list" plus the lists already in the body (click to edit). */
+function JsonBodyLists({ body, ro, onChange }: { body: string; ro: boolean; onChange: (b: string) => void }) {
+  const [edit, setEdit] = useState<{ key: string; d?: MapDirective } | null>(null)
+  const existing = topLevelDirectives(body)
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {!ro && <BuildListButton onClick={() => setEdit({ key: '' })} />}
+      {existing.map(({ key, d }) => (
+        <button key={key} type="button" disabled={ro} onClick={() => setEdit({ key, d })} title="Edit this list"
+          className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-700 hover:bg-indigo-100">
+          {key} ← {d.$map}
+        </button>
+      ))}
+      <ListBuilderDialog open={!!edit} onClose={() => setEdit(null)} initialTarget={edit?.key} initial={edit?.d}
+        onApply={(target, d) => {
+          const r = putDirective(body, target, d)
+          if (!r.ok) {
+            toast.error('The body is not a JSON object, so the list could not be added. Fix the JSON or clear the body first.')
+            return
+          }
+          onChange(r.body)
+        }} />
+    </div>
+  )
+}
+
+/** Under a key-value body mapping: add or edit rows whose value is a list. */
+function MappingLists({ rows, ro, onChange }: { rows: KV[]; ro: boolean; onChange: (r: KV[]) => void }) {
+  const [edit, setEdit] = useState<{ index: number; key: string; d?: MapDirective } | null>(null)
+  const lists = rows.map((r, i) => {
+    try {
+      const d = JSON.parse(r.value)
+      return d && typeof d === 'object' && '$map' in d ? { i, key: r.key, d: d as MapDirective } : null
+    } catch {
+      return null
+    }
+  }).filter(Boolean) as { i: number; key: string; d: MapDirective }[]
+  return (
+    <div className="flex flex-wrap items-center gap-1.5">
+      {!ro && <BuildListButton onClick={() => setEdit({ index: -1, key: '' })} />}
+      {lists.map(({ i, key, d }) => (
+        <button key={i} type="button" disabled={ro} onClick={() => setEdit({ index: i, key, d })} title="Edit this list"
+          className="rounded border border-indigo-200 bg-indigo-50 px-1.5 py-0.5 font-mono text-[10.5px] text-indigo-700 hover:bg-indigo-100">
+          {key} ← {d.$map}
+        </button>
+      ))}
+      <ListBuilderDialog open={!!edit} onClose={() => setEdit(null)} initialTarget={edit?.key} initial={edit?.d}
+        onApply={(target, d) => {
+          const row: KV = { key: target, value: JSON.stringify(d) }
+          onChange(edit && edit.index >= 0 ? rows.map((r, j) => (j === edit.index ? { ...r, ...row } : r)) : [...rows, row])
+        }} />
+    </div>
+  )
 }

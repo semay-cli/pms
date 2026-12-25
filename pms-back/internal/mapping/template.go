@@ -50,6 +50,13 @@ func (r *Resolver) Value(tpl string) any {
 
 // String interpolates every placeholder in tpl.
 func (r *Resolver) String(tpl string, esc Escape) string {
+	if strings.Contains(tpl, "#each") && eachOpenRe.MatchString(tpl) {
+		return r.expandEach(tpl, esc, func(s string) string { return r.interpolate(s, esc) })
+	}
+	return r.interpolate(tpl, esc)
+}
+
+func (r *Resolver) interpolate(tpl string, esc Escape) string {
 	return placeholderRe.ReplaceAllStringFunc(tpl, func(m string) string {
 		expr := placeholderRe.FindStringSubmatch(m)[1]
 		v, _ := r.Eval(expr)
@@ -74,6 +81,9 @@ func (r *Resolver) Deep(v any) any {
 		}
 		return r.Value(t)
 	case map[string]any:
+		if isMapDirective(t) {
+			return r.evalMap(t)
+		}
 		out := make(map[string]any, len(t))
 		for k, val := range t {
 			out[r.String(k, EscapeNone)] = r.Deep(val)
@@ -175,7 +185,9 @@ func unquote(s string) string {
 
 // Filters lists the supported template filters (also shown by the UI).
 var Filters = []string{"default:<value>", "json", "string", "number", "int", "bool", "upper", "lower", "trim",
-	"urlencode", "base64", "base64decode", "length", "join:<sep>", "first", "last", "xml"}
+	"urlencode", "base64", "base64decode", "length", "join:<sep>", "first", "last", "xml",
+	"where:<path>=<value>", "pluck:<path>", "sum", "min", "max", "unique", "flatten", "compact", "keys", "values",
+	"eq:<v>", "ne:<v>", "gt:<n>", "gte:<n>", "lt:<n>", "lte:<n>", "contains:<v>", "not"}
 
 func applyFilter(f string, v any, ok bool) (any, bool) {
 	name, arg, _ := strings.Cut(f, ":")
@@ -259,6 +271,10 @@ func applyFilter(f string, v any, ok bool) (any, bool) {
 			return arr[len(arr)-1], ok
 		}
 		return nil, false
+	default:
+		if out, handled := applyListFilter(name, arg, v); handled {
+			return out, ok
+		}
 	}
 	return v, ok
 }

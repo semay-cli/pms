@@ -1,6 +1,7 @@
 // Visual variable picker + template-aware inputs. Variables available to the
 // stage being edited are provided through VarsContext by the stage drawer.
-import { createContext, useContext, useEffect, useMemo, useRef, useState } from 'react'
+import { createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import { Braces, Plus, Search, Trash2 } from 'lucide-react'
 import type { VarEntry } from '@/lib/variables'
 import type { KV, Mapping } from '@/lib/types'
@@ -15,11 +16,37 @@ export function VariablePicker({ onPick, className, label }: { onPick: (path: st
   const [open, setOpen] = useState(false)
   const [q, setQ] = useState('')
   const ref = useRef<HTMLDivElement>(null)
+  const pop = useRef<HTMLDivElement>(null)
+  const [pos, setPos] = useState<{ left: number; top: number; maxH: number } | null>(null)
   useEffect(() => {
     if (!open) return
-    const h = (e: MouseEvent) => ref.current && !ref.current.contains(e.target as Node) && setOpen(false)
+    const h = (e: MouseEvent) => {
+      const t = e.target as Node
+      if (ref.current?.contains(t) || pop.current?.contains(t)) return
+      setOpen(false)
+    }
+    const close = (e: Event) => { if (!pop.current?.contains(e.target as Node)) setOpen(false) }
     document.addEventListener('mousedown', h)
-    return () => document.removeEventListener('mousedown', h)
+    window.addEventListener('resize', close)
+    document.addEventListener('scroll', close, true)
+    return () => {
+      document.removeEventListener('mousedown', h)
+      window.removeEventListener('resize', close)
+      document.removeEventListener('scroll', close, true)
+    }
+  }, [open])
+  // The popup is portalled to <body> with fixed positioning so a panel edge or
+  // scroll container can never clip it; it is kept inside the viewport.
+  useLayoutEffect(() => {
+    if (!open || !ref.current) return
+    const r = ref.current.getBoundingClientRect()
+    const W = Math.min(420, window.innerWidth - 16)
+    const left = Math.min(Math.max(8, r.right - W), window.innerWidth - W - 8)
+    const below = window.innerHeight - r.bottom - 12
+    const above = r.top - 12
+    const maxH = Math.min(380, Math.max(below, above))
+    const top = below >= 240 || below >= above ? r.bottom + 4 : Math.max(8, r.top - 4 - maxH)
+    setPos({ left, top, maxH })
   }, [open])
   const groups = useMemo(() => {
     const f = q.trim().toLowerCase()
@@ -32,22 +59,23 @@ export function VariablePicker({ onPick, className, label }: { onPick: (path: st
   }, [vars, q])
 
   return (
-    <div className={cn('relative', className)} ref={ref}>
+    <div className={cn('relative shrink-0', className)} ref={ref}>
       <button
         type="button"
         title="Insert variable"
         onClick={() => setOpen(!open)}
-        className="inline-flex h-7 items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-1.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
+        className="inline-flex h-7 shrink-0 items-center gap-1 rounded-md border border-indigo-200 bg-indigo-50 px-1.5 text-[11px] font-medium text-indigo-700 hover:bg-indigo-100"
       >
         <Braces className="h-3.5 w-3.5" />{label}
       </button>
-      {open && (
-        <div className="absolute right-0 top-8 z-50 w-[420px] rounded-lg border border-slate-200 bg-white shadow-xl">
+      {open && pos && createPortal(
+        <div ref={pop} style={{ left: pos.left, top: pos.top, width: Math.min(420, window.innerWidth - 16), maxHeight: pos.maxH }}
+          className="fixed z-[60] flex flex-col rounded-lg border border-slate-200 bg-white shadow-xl">
           <div className="flex items-center gap-2 border-b border-slate-100 px-2.5 py-2">
             <Search className="h-3.5 w-3.5 text-slate-400" />
             <input autoFocus value={q} onChange={(e) => setQ(e.target.value)} placeholder="Search order fields, stage outputs, variables…" className="w-full text-xs outline-none" />
           </div>
-          <div className="scroll-thin max-h-80 overflow-y-auto py-1">
+          <div className="scroll-thin min-h-0 flex-1 overflow-y-auto py-1">
             {groups.length === 0 && <div className="px-3 py-4 text-center text-xs text-slate-400">No variables</div>}
             {groups.map(([g, items]) => (
               <div key={g}>
@@ -70,9 +98,10 @@ export function VariablePicker({ onPick, className, label }: { onPick: (path: st
             ))}
           </div>
           <div className="border-t border-slate-100 px-3 py-1.5 text-[10px] text-slate-400">
-            Filters: <code>{'{{x | default:"n/a"}}'}</code> <code>| upper</code> <code>| json</code> <code>| length</code> <code>| urlencode</code>
+            Filters: <code>{'{{x | default:"n/a"}}'}</code> <code>| upper</code> <code>| json</code> <code>| length</code> <code>| pluck:field</code> <code>| sum</code>
           </div>
-        </div>
+        </div>,
+        document.body,
       )}
     </div>
   )
@@ -80,13 +109,24 @@ export function VariablePicker({ onPick, className, label }: { onPick: (path: st
 
 const refRe = /\{\{\s*(.*?)\s*\}\}/g
 
+/** Names bound by loops in a template ($map "$as" and {{#each … as x}}), plus item/loop. */
+function loopNames(value: string) {
+  const names = new Set(['item', 'loop'])
+  for (const m of value.matchAll(/"\$as"\s*:\s*"(\w+)"/g)) names.add(m[1])
+  for (const m of value.matchAll(/\{\{\s*#each\s+.+?\s+as\s+(\w+)/g)) names.add(m[1])
+  return names
+}
+
 function unknownRefs(value: string, vars: VarEntry[]) {
   if (!vars.length) return []
   const known = new Set(vars.map((v) => v.path))
+  const loops = loopNames(value)
   const res: string[] = []
   for (const m of value.matchAll(refRe)) {
     const head = m[1].split('|')[0].trim()
-    if (!head || /^["'\d]/.test(head) || head.startsWith('fn.') || head.startsWith('$') || ['true', 'false', 'null'].includes(head)) continue
+    if (!head || /^["'\d#/]/.test(head) || head.startsWith('fn.') || head.startsWith('$') || ['true', 'false', 'null'].includes(head)) continue
+    if (known.has(head) || [...known].some((k) => head.startsWith(k + '.'))) continue
+    if (loops.has(head.split(/[.[]/)[0])) continue
     const norm = head.replace(/\[\d+\]/g, '[0]')
     const ok = known.has(norm) || [...known].some((k) => norm.startsWith(k + '.') || norm.startsWith(k + '['))
     if (!ok) res.push(head)
@@ -130,9 +170,9 @@ export function TemplateField({ value, onChange, multiline, rows = 4, placeholde
     <div className={className}>
       <div className="relative flex items-start gap-1.5">
         {multiline ? (
-          <Textarea ref={ref} rows={rows} value={value ?? ''} disabled={disabled} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} className="flex-1" spellCheck={false} />
+          <Textarea ref={ref} rows={rows} value={value ?? ''} disabled={disabled} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} className="min-w-0 flex-1" spellCheck={false} />
         ) : (
-          <Input ref={ref} value={value ?? ''} disabled={disabled} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} className={cn('h-8 flex-1', mono && 'font-mono text-xs')} spellCheck={false} />
+          <Input ref={ref} value={value ?? ''} disabled={disabled} placeholder={placeholder} onChange={(e) => onChange(e.target.value)} className={cn('h-8 min-w-0 flex-1', mono && 'font-mono text-xs')} spellCheck={false} />
         )}
         {!disabled && <VariablePicker onPick={insert} className="mt-0.5" />}
       </div>
@@ -252,9 +292,9 @@ export function MappingList({ rows, onChange, disabled, nameLabel, exprLabel, ex
           <Input value={r.name} disabled={disabled} placeholder="name" onChange={(e) => set(i, { name: e.target.value.replace(/[^\w.]/g, '_') })} className="h-8 font-mono text-xs" />
           <div className="flex items-start gap-1">
             {exprMode === 'path' ? (
-              <Input value={r.expression} disabled={disabled} placeholder={exprPlaceholder} onChange={(e) => set(i, { expression: e.target.value })} className="h-8 flex-1 font-mono text-xs" spellCheck={false} />
+              <Input value={r.expression} disabled={disabled} placeholder={exprPlaceholder} onChange={(e) => set(i, { expression: e.target.value })} className="h-8 min-w-0 flex-1 font-mono text-xs" spellCheck={false} />
             ) : (
-              <TemplateField value={r.expression} disabled={disabled} placeholder={exprPlaceholder} onChange={(v) => set(i, { expression: v })} className="flex-1" />
+              <TemplateField value={r.expression} disabled={disabled} placeholder={exprPlaceholder} onChange={(v) => set(i, { expression: v })} className="min-w-0 flex-1" />
             )}
             {extraAction?.(i)}
           </div>

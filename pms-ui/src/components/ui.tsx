@@ -1,5 +1,5 @@
 // Minimal shadcn/ui-style primitives built on Tailwind.
-import { forwardRef, useEffect, type ButtonHTMLAttributes, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react'
+import { forwardRef, useEffect, useState, type ButtonHTMLAttributes, type PointerEvent as ReactPointerEvent, type InputHTMLAttributes, type ReactNode, type SelectHTMLAttributes, type TextareaHTMLAttributes } from 'react'
 import { X, Loader2 } from 'lucide-react'
 import { cn } from '@/lib/utils'
 
@@ -156,19 +156,60 @@ export function Dialog({ open, onClose, title, children, footer, wide }: { open:
   )
 }
 
-export function Drawer({ open, onClose, title, subtitle, children, width = 'w-[640px]' }: { open: boolean; onClose: () => void; title: ReactNode; subtitle?: ReactNode; children: ReactNode; width?: string }) {
+/**
+ * Right-hand side panel. With `resizable`, the left edge can be dragged
+ * (double-click resets); the width is remembered per `storageKey`.
+ */
+export function Drawer({ open, onClose, title, subtitle, children, width = 'w-[640px]', resizable, defaultWidth = 720, minWidth = 420, storageKey }: {
+  open: boolean; onClose: () => void; title: ReactNode; subtitle?: ReactNode; children: ReactNode; width?: string
+  resizable?: boolean; defaultWidth?: number; minWidth?: number; storageKey?: string
+}) {
   useEscape(onClose)
+  const key = storageKey ? `pms.drawer.${storageKey}` : null
+  const [px, setPx] = useState<number>(() => {
+    try { const v = key && Number(localStorage.getItem(key)); if (v && v >= minWidth) return v } catch { /* storage unavailable */ }
+    return defaultWidth
+  })
+  const clamp = (w: number) => Math.round(Math.min(Math.max(w, minWidth), Math.max(minWidth, window.innerWidth - 80)))
+  const save = (w: number) => { try { if (key) localStorage.setItem(key, String(w)) } catch { /* ignore */ } }
+  const startDrag = (e: ReactPointerEvent<HTMLDivElement>) => {
+    e.preventDefault()
+    const startX = e.clientX
+    const startW = px
+    let last = startW
+    const move = (ev: PointerEvent) => { last = clamp(startW + (startX - ev.clientX)); setPx(last) }
+    const up = () => {
+      window.removeEventListener('pointermove', move)
+      window.removeEventListener('pointerup', up)
+      document.body.style.removeProperty('cursor')
+      document.body.style.removeProperty('user-select')
+      save(last)
+    }
+    document.body.style.cursor = 'col-resize'
+    document.body.style.userSelect = 'none'
+    window.addEventListener('pointermove', move)
+    window.addEventListener('pointerup', up)
+  }
   if (!open) return null
   return (
-    <div className={cn('fixed inset-y-0 right-0 z-40 flex max-w-full flex-col border-l border-slate-200 bg-white shadow-2xl', width)}>
+    <div className={cn('fixed inset-y-0 right-0 z-40 flex max-w-full flex-col border-l border-slate-200 bg-white shadow-2xl', !resizable && width)}
+      style={resizable ? { width: clamp(px) } : undefined}>
+      {resizable && (
+        <div role="separator" aria-orientation="vertical" aria-label="Resize panel" title="Drag to resize · double-click to reset"
+          onPointerDown={startDrag} onDoubleClick={() => { setPx(defaultWidth); save(defaultWidth) }}
+          className="group absolute inset-y-0 -left-1.5 z-10 flex w-3 cursor-col-resize items-center justify-center">
+          <div className="h-full w-px bg-transparent transition group-hover:bg-indigo-400" />
+          <div className="absolute h-10 w-1.5 rounded-full bg-slate-300 opacity-0 transition group-hover:opacity-100" />
+        </div>
+      )}
       <div className="flex items-start justify-between border-b border-slate-100 px-5 py-3">
-        <div>
+        <div className="min-w-0">
           <h2 className="text-sm font-semibold">{title}</h2>
           {subtitle && <div className="mt-0.5 text-xs text-slate-500">{subtitle}</div>}
         </div>
         <button onClick={onClose} className="rounded p-1 text-slate-400 hover:bg-slate-100 hover:text-slate-700"><X className="h-4 w-4" /></button>
       </div>
-      <div className="scroll-thin flex-1 overflow-y-auto">{children}</div>
+      <div className="scroll-thin flex-1 overflow-y-auto overflow-x-hidden">{children}</div>
     </div>
   )
 }

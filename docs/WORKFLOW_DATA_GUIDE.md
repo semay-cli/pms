@@ -458,10 +458,31 @@ The *default value* is used when the path is missing or null. It is JSON: `"STAN
 | `{{vars.MOCK_REST_URL}}/api/inventory/{{order.sku \| urlencode}}` | URL with a safe path segment |
 
 Filters: `default json string number int bool upper lower trim urlencode base64 base64decode length join first last xml`.
+For lists: `where pluck sum min max unique flatten compact keys values`; comparisons: `eq ne gt gte lt lte contains not` (TECHNICAL.md §5).
 
 ### 7.3 Pass a whole object from one service to another
 `"{{steps.build_quote.output}}"` as a whole JSON value inserts the entire object (see §8, `send_quote`). Use
 `body_mode: mapping` instead when you want to pick fields from several stages into a new shape, like `fulfill_order` in §5.1.
+
+### 7.3b Build an array from rows or a response list
+Say a database stage `load_lines` returned `rows: [{sku, qty, status}, …]` and the next REST call wants
+`{"items": [{"code": …, "quantity": …}]}` with only active lines. In the REST stage's JSON body:
+
+```json
+{
+  "order_id": "{{order.id}}",
+  "items": {
+    "$map": "steps.load_lines.response.rows", "$as": "row",
+    "$where": "{{row.status | eq:\"ACTIVE\"}}",
+    "$to": { "code": "{{row.sku}}", "quantity": "{{row.qty | int}}" }
+  },
+  "total_qty": "{{steps.load_lines.response.rows | where:\"status=ACTIVE\" | pluck:qty | sum}}"
+}
+```
+
+You don't have to type this: click **Build list** under the body, pick the list, then click the fields you want, rename them and
+add a filter. The dialog shows the result against the sample data. For SOAP, repeat XML with
+`{{#each steps.load_lines.response.rows as row}}<Line code="{{row.sku}}"/>{{/each}}`. Details: TECHNICAL.md §5, "Building lists from lists".
 
 ### 7.4 Reshape or combine first (map stage)
 An *automatic → map* stage builds a new object from many sources, such as `build_quote` in §8. Its output then has one clean

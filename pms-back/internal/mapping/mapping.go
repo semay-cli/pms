@@ -24,6 +24,12 @@ func (r *Resolver) ResolveSource(expr string) any {
 	if e == "" {
 		return ""
 	}
+	if e[0] == '{' || e[0] == '[' { // JSON object/array: may hold templates or a $map
+		var lit any
+		if err := json.Unmarshal([]byte(e), &lit); err == nil {
+			return r.Deep(lit)
+		}
+	}
 	if HasPlaceholder(e) {
 		return r.Value(e)
 	}
@@ -55,7 +61,7 @@ func looksLikePath(e string) bool {
 		root = e[:i]
 	}
 	switch root {
-	case "order", "steps", "input", "vars", "meta", "fn", "item":
+	case "order", "steps", "input", "vars", "meta", "fn", "item", "loop":
 		return true
 	}
 	return false

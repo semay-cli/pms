@@ -9,6 +9,7 @@ import { Badge, Button, Drawer, Field, Input, Switch, Tabs, Textarea } from '@/c
 import { JsonBlock, StageIcon, StatusBadge, metaFor } from '@/components/common'
 import { MappingList, VarsContext } from '@/components/VariablePicker'
 import { ConfigForm } from './forms'
+import { SampleCtx } from './ListBuilder'
 
 type Tab = 'general' | 'config' | 'inputs' | 'outputs' | 'reliability' | 'test'
 
@@ -25,16 +26,18 @@ export function StageDrawer({ version, stage, onChange, onClose, onDelete, ro, g
 }) {
   const [tab, setTab] = useState<Tab>('config')
   const vars = useMemo(() => buildVariables(version, stage, globals), [version, stage, globals])
+  const sampleCtx = useMemo(() => buildSampleContext(version, stage, lastOutputs) as Record<string, unknown>, [version, stage, lastOutputs])
   const set = (patch: Partial<Stage>) => onChange({ ...stage, ...patch })
   const setConfig = (patch: Record<string, any>) => onChange({ ...stage, config: { ...stage.config, ...patch } })
   const isStart = version.start_stage_key === stage.key
   const m = metaFor(stage.type)
 
   return (
-    <Drawer open onClose={onClose} width="w-[720px]"
+    <Drawer open onClose={onClose} resizable storageKey="stage" defaultWidth={720} minWidth={480}
       title={<span className="flex items-center gap-2"><StageIcon type={stage.type} />{stage.name || stage.key}</span>}
       subtitle={<span className="flex items-center gap-2"><span className="font-mono">{stage.key}</span><Badge>{m.label}</Badge>{isStart && <Badge tone="indigo">start</Badge>}{ro && <Badge tone="amber">read-only</Badge>}</span>}
     >
+      <SampleCtx.Provider value={sampleCtx}>
       <VarsContext.Provider value={vars}>
         <Tabs value={tab} onChange={setTab} className="sticky top-0 z-10 bg-white px-4"
           tabs={[
@@ -99,6 +102,7 @@ export function StageDrawer({ version, stage, onChange, onClose, onDelete, ro, g
           )}
         </div>
       </VarsContext.Provider>
+      </SampleCtx.Provider>
     </Drawer>
   )
 }

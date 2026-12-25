@@ -19,6 +19,7 @@ such as a new stage type, filter or operator.
 | `mock-services/` | Go module `pms-mocks` | `cmd/mock-rest`, `cmd/mock-soap`, `internal/common` |
 | `keycloak/realm-export.json` | | realm `pms`, imported by compose |
 | `docker-compose.yml`, `.env.example` | | full stack; `KEYCLOAK_ENABLED` toggle |
+| `Dockerfile` (root) | | production image: UI built into `/srv/ui`, served by the Go server (`UI_DIR`) as an SPA |
 | `go.work` | | IDE convenience only. Docker builds use `GOWORK=off` |
 
 Backend packages and their single responsibilities:
@@ -43,6 +44,9 @@ npm run dev                               # :5173, proxies /api to :8080 (VITE_P
 ./scripts/dev.sh [--seed]                 # --seed once: demo workflows + orders; ./scripts/reset-db.sh to wipe the PMS schemas
                                           # KEYCLOAK_ENABLED=true: also starts/stops the local Keycloak container
 ./scripts/fixtures.sh run [-tag happy]    # end-to-end scenarios with fake users (needs the stack running)
+
+# production: one binary serves API + UI (UI_DIR)
+./scripts/build-prod.sh                   # or: docker build -t pms .
 
 # full stack in Docker
 docker compose up --build                 # + --profile auth for Keycloak
@@ -74,7 +78,7 @@ when a status or route changed. If a change is intentional, update `expect` in `
 11. **Business vs infrastructure errors.** A failed external call is a `Result{Status: failed}` (routed, retried per policy). Returning a Go `error` from `HandleMessage` means *infrastructure* failure: it is redelivered and eventually dead-lettered.
 12. **Operator flags and channels are enforced in the engine**, not only in the UI: `Stage.CanRetry()` gates automatic retries plus Retry/Resume, `Stage.CanSkip()` gates Skip, and `Initiate` validates the channel. New operations that re-run or bypass a stage must check the same flags.
 13. **Idempotency.** Mutating endpoints go through the `Idempotency-Key` middleware. Handlers must stay deterministic for the same request and must not depend on being called twice. Initiate keys live on the order, scoped per channel.
-14. **Context shape is an API.** `order.*`, `steps.<key>.{status,outcome,request,response,meta,output,error,attempt,input}`, `vars.*`, `meta.*` (incl. `meta.channel`), `fn.*` are referenced by user-authored templates. Additive changes only.
+14. **Context shape is an API.** `order.*`, `steps.<key>.{status,outcome,request,response,meta,output,error,attempt,input}`, `vars.*`, `meta.*` (incl. `meta.channel`), `fn.*` are referenced by user-authored templates. Inside `$map` / `{{#each}}` loops the item alias (default `item`) and `loop.*` are added too. Additive changes only, and the resolver never re-evaluates resolved output: data containing `{{…}}` must stay data.
 
 ## 5. Common tasks
 
