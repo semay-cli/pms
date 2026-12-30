@@ -250,6 +250,11 @@ func (r *Rabbit) consumeOnce(ctx context.Context, handler Handler, concurrency i
 }
 
 func (r *Rabbit) dispatch(ctx context.Context, handler Handler, d amqp.Delivery) {
+	// A shutdown (ctx cancelled) stops new deliveries but must not abort a
+	// stage that is executing: cancelling it would record a business failure.
+	// The process waits for in-flight messages (SHUTDOWN_TIMEOUT); anything
+	// still unacked when it exits is requeued by RabbitMQ.
+	ctx = context.WithoutCancel(ctx)
 	var msg domain.EngineMessage
 	if err := json.Unmarshal(d.Body, &msg); err != nil {
 		r.log.Error("undecodable message dead-lettered", zap.Error(err), zap.ByteString("body", truncate(d.Body, 512)))

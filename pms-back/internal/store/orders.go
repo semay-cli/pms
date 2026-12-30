@@ -219,13 +219,57 @@ func (s *Store) InsertExecution(ctx context.Context, q Querier, e *domain.StageE
 	if triggerMsgID != "" {
 		trig = triggerMsgID
 	}
+	var token any
+	if e.ClaimToken != "" {
+		token = e.ClaimToken
+	}
 	err := q.QueryRow(ctx, `INSERT INTO stage_executions(order_id, stage_key, stage_name, stage_type, attempt, run_seq, trigger_msg_id,
-		status, is_compensation, actor, version_revision) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id, started_at`,
-		e.OrderID, e.StageKey, e.StageName, e.StageType, e.Attempt, e.RunSeq, trig, e.Status, e.IsCompensation, e.Actor, e.VersionRevision).Scan(&e.ID, &e.StartedAt)
+		status, is_compensation, actor, version_revision, claim_token) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12) RETURNING id, started_at`,
+		e.OrderID, e.StageKey, e.StageName, e.StageType, e.Attempt, e.RunSeq, trig, e.Status, e.IsCompensation, e.Actor, e.VersionRevision, token).Scan(&e.ID, &e.StartedAt)
 	if err != nil && isUniqueViolation(err) {
 		return ErrConflict
 	}
 	return err
+}
+
+// ExecutionClaim is the ownership state of the execution a message created.
+type ExecutionClaim struct {
+	ID        string
+	Status    string
+	StartedAt time.Time
+	Token     string // "" for rows claimed before fencing existed
+}
+
+// ClaimByTrigger locks the execution created by a message (lock the order
+// row first, see invariant 6).
+func (s *Store) ClaimByTrigger(ctx context.Context, q Querier, triggerMsgID string) (*ExecutionClaim, error) {
+	var c ExecutionClaim
+	var tok *string
+	err := q.QueryRow(ctx, `SELECT id, status, started_at, claim_token::text FROM stage_executions WHERE trigger_msg_id=$1 FOR UPDATE`, triggerMsgID).
+		Scan(&c.ID, &c.Status, &c.StartedAt, &tok)
+	if tok != nil {
+		c.Token = *tok
+	}
+	return &c, notFound(err)
+}
+
+// ClaimOf locks an execution and returns its ownership state.
+func (s *Store) ClaimOf(ctx context.Context, q Querier, id string) (*ExecutionClaim, error) {
+	var c ExecutionClaim
+	var tok *string
+	err := q.QueryRow(ctx, `SELECT id, status, started_at, claim_token::text FROM stage_executions WHERE id=$1 FOR UPDATE`, id).
+		Scan(&c.ID, &c.Status, &c.StartedAt, &tok)
+	if tok != nil {
+		c.Token = *tok
+	}
+	return &c, notFound(err)
+}
+
+// Reclaim hands a running execution to a new owner (its worker died).
+func (s *Store) Reclaim(ctx context.Context, q Querier, id, token string) (time.Time, error) {
+	var started time.Time
+	err := q.QueryRow(ctx, `UPDATE stage_executions SET claim_token=$2, started_at=now() WHERE id=$1 RETURNING started_at`, id, token).Scan(&started)
+	return started, err
 }
 
 func (s *Store) FinishExecution(ctx context.Context, q Querier, e *domain.StageExecution) error {

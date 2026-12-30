@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -43,9 +44,37 @@ func Connect(ctx context.Context, dsn, schema string) (*pgxpool.Pool, error) {
 	return pool, nil
 }
 
+// WithLock runs fn while holding a session-level Postgres advisory lock named
+// name. Instances that start together queue up on it, so startup work such as
+// migrations and seeding runs once at a time across the whole deployment.
+func WithLock(ctx context.Context, pool *pgxpool.Pool, name string, fn func() error) error {
+	conn, err := pool.Acquire(ctx)
+	if err != nil {
+		return fmt.Errorf("advisory lock %s: %w", name, err)
+	}
+	defer conn.Release()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_lock(hashtextextended($1, 0))`, name); err != nil {
+		return fmt.Errorf("advisory lock %s: %w", name, err)
+	}
+	defer func() {
+		// a fresh context: the lock must be released even if ctx was cancelled
+		uctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := conn.Exec(uctx, `SELECT pg_advisory_unlock(hashtextextended($1, 0))`, name); err != nil {
+			conn.Conn().Close(uctx) // closing the session drops the lock
+		}
+	}()
+	return fn()
+}
+
 // Migrate creates the schema (if needed) and applies pending migrations in
-// lexical order, each inside its own transaction.
+// lexical order, each inside its own transaction. It holds an advisory lock,
+// so instances starting at the same time do not race on the same migration.
 func Migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
+	return WithLock(ctx, pool, "pms:migrate:"+schema, func() error { return migrate(ctx, pool, schema) })
+}
+
+func migrate(ctx context.Context, pool *pgxpool.Pool, schema string) error {
 	if _, err := pool.Exec(ctx, "CREATE SCHEMA IF NOT EXISTS "+pgx.Identifier{schema}.Sanitize()); err != nil {
 		return fmt.Errorf("create schema: %w", err)
 	}

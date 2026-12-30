@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"sync"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
@@ -27,66 +26,14 @@ import (
 
 const sessionCookie = "pms_session"
 
-type loginThrottle struct {
-	mu   sync.Mutex
-	hits map[string]*throttleEntry
-}
-
-type throttleEntry struct {
-	failures int
-	until    time.Time // blocked until
-	first    time.Time
-}
-
+// Sign-in throttling. The counters are stored in Postgres (login_attempts),
+// so the limits hold across all API instances behind a load balancer.
 const (
 	throttleWindow   = 5 * time.Minute
 	maxUserFailures  = 5  // per username + IP
 	maxIPFailures    = 50 // per IP, any usernames (high: behind a proxy all users share one IP)
 	throttleLockTime = 5 * time.Minute
 )
-
-var throttle = &loginThrottle{hits: map[string]*throttleEntry{}}
-
-// blocked returns how long the caller must wait, or 0.
-func (t *loginThrottle) blocked(keys ...string) time.Duration {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := time.Now()
-	for _, k := range keys {
-		if e := t.hits[k]; e != nil && now.Before(e.until) {
-			return e.until.Sub(now)
-		}
-	}
-	return 0
-}
-
-func (t *loginThrottle) fail(key string, limit int) {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	now := time.Now()
-	e := t.hits[key]
-	if e == nil || now.Sub(e.first) > throttleWindow {
-		e = &throttleEntry{first: now}
-		t.hits[key] = e
-	}
-	e.failures++
-	if e.failures >= limit {
-		e.until = now.Add(throttleLockTime)
-	}
-	if len(t.hits) > 10000 { // bound memory: drop stale entries
-		for k, v := range t.hits {
-			if now.Sub(v.first) > throttleWindow && now.After(v.until) {
-				delete(t.hits, k)
-			}
-		}
-	}
-}
-
-func (t *loginThrottle) reset(key string) {
-	t.mu.Lock()
-	delete(t.hits, key)
-	t.mu.Unlock()
-}
 
 func (s *Server) formLoginEnabled() error {
 	if !s.Auth.Enabled() {
@@ -128,7 +75,12 @@ func (s *Server) login(c *fiber.Ctx) error {
 	user := strings.ToLower(strings.TrimSpace(b.Username))
 	ipKey, userKey := "ip|"+c.IP(), "user|"+c.IP()+"|"+user
 	log := logging.From(c.Context(), s.Log).With(zap.String("username", user), zap.String("ip", c.IP()))
-	if wait := throttle.blocked(userKey, ipKey); wait > 0 {
+	wait, err := s.Store.LoginBlockedFor(c.Context(), userKey, ipKey)
+	if err != nil {
+		log.Error("sign-in throttle lookup failed", zap.Error(err))
+		return fiber.NewError(fiber.StatusServiceUnavailable, "sign-in is temporarily unavailable; try again shortly")
+	}
+	if wait > 0 {
 		c.Set(fiber.HeaderRetryAfter, fmt.Sprint(int(wait.Seconds())+1))
 		log.Warn("sign-in throttled")
 		return fiber.NewError(fiber.StatusTooManyRequests, fmt.Sprintf("too many failed sign-in attempts; try again in %d minute(s)", int(wait.Minutes())+1))
@@ -137,8 +89,14 @@ func (s *Server) login(c *fiber.Ctx) error {
 	if err != nil {
 		switch {
 		case errors.Is(err, auth.ErrInvalidCredentials):
-			throttle.fail(userKey, maxUserFailures)
-			throttle.fail(ipKey, maxIPFailures)
+			for _, f := range []struct {
+				key   string
+				limit int
+			}{{userKey, maxUserFailures}, {ipKey, maxIPFailures}} {
+				if ferr := s.Store.LoginFailed(c.Context(), f.key, f.limit, throttleWindow, throttleLockTime); ferr != nil {
+					log.Warn("recording failed sign-in", zap.Error(ferr))
+				}
+			}
 			log.Info("sign-in failed", zap.String("reason", err.Error()))
 			msg := "Invalid username or password"
 			if d := strings.TrimPrefix(err.Error(), auth.ErrInvalidCredentials.Error()+": "); d != err.Error() && d != "" {
@@ -155,12 +113,12 @@ func (s *Server) login(c *fiber.Ctx) error {
 	}
 	if !s.Auth.UIAllowed(p) {
 		_ = s.Auth.Logout(c.Context(), ts.RefreshToken)
-		throttle.reset(userKey)
+		_ = s.Store.LoginReset(c.Context(), userKey)
 		log.Info("sign-in refused: not a console role", zap.Strings("roles", p.Roles))
 		return fiber.NewError(fiber.StatusForbidden, fmt.Sprintf(
 			"This console is for system administrators (%s). Orders are handled by integrating systems through the API.", strings.Join(s.Auth.UIRoles(), ", ")))
 	}
-	throttle.reset(userKey)
+	_ = s.Store.LoginReset(c.Context(), userKey)
 	s.setSession(c, ts)
 	log.Info("signed in", zap.String("sub", p.Subject))
 	return c.JSON(fiber.Map{"access_token": ts.AccessToken, "expires_in": ts.ExpiresIn, "principal": p})

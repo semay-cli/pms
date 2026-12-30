@@ -93,7 +93,7 @@ Schema `pms`. Migrations live in `internal/db/migrations` and are applied at sta
 | `connections` | Named DB connections: driver postgres/mysql, DSN (masked on read), `read_only` |
 | `variables` | Global `vars.*` key/value, `is_secret` |
 | `orders` | reference, external_ref, `channel`, `idempotency_key` + `idempotency_fingerprint` (unique per channel), version pin, status, business_status, current/failed stage, `run_seq`, `step_count`, payload, `context` jsonb, metadata, cancel info, error |
-| `stage_executions` | one row per attempt: `trigger_msg_id` (unique, dedupe), run_seq, attempt, status, outcome, input, resolved_request, raw_response, output, error, timing, `is_compensation` |
+| `stage_executions` | one row per attempt: `trigger_msg_id` (unique, dedupe), `claim_token` (fences the worker that owns a running attempt), run_seq, attempt, status, outcome, input, resolved_request, raw_response, output, error, timing, `is_compensation` |
 | `approval_tasks` | order/stage/execution, title, instructions, approver_roles[], display jsonb, require_comment, due_at, timeout_action, status, decided_by/at, comment |
 | `order_events` | Append-only audit trail: type, stage_key, message, data, actor |
 | `channels` | Order sources: key, name, `enabled`, `allowed_workflows[]` (empty = any). Seeded: `api` (default), `web` |
@@ -101,6 +101,7 @@ Schema `pms`. Migrations live in `internal/db/migrations` and are applied at sta
 | `telemetry_logs` | Monitoring: captured log lines (ts, level, logger, message, caller, instance, fields jsonb). Deleted after the retention / row cap |
 | `telemetry_settings` | One row: retention and capture-level overrides from the UI, last cleanup |
 | `idempotency_keys` | `Idempotency-Key` responses of operation endpoints: (scope, key), fingerprint, state, stored status/body, `expires_at` |
+| `login_attempts` | Failed in-app sign-ins per `user|ip|name` and per `ip|…`: failures, window start, `locked_until`. Shared by all API instances; stale rows purged hourly |
 
 `stages` also has `skippable` and `retryable` (both default `true`). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
@@ -387,13 +388,18 @@ Exchange and queue names use the `RABBITMQ_PREFIX` (default `pms`).
 | `pms.work` | durable queue | bound `engine.#`, `x-dead-letter-exchange=pms.dlx` |
 | `pms.dlx` → `pms.dlq` | fanout + queue | poison or exhausted messages |
 | `pms.delay.<ms>` | queues created on demand | `x-message-ttl=<ms>`, dead-letter to `pms.engine` (`engine.delayed`), `x-expires` cleanup |
-| `pms.events` | topic exchange | lifecycle events for integrators: `order.initiated`, `order.completed`, `order.failed`, `order.cancelled`, `order.retried`, `stage.completed`, `stage.failed`, `approval.requested` |
+| `pms.events` | topic exchange | lifecycle events for integrators: `order.initiated`, `order.completed`, `order.failed`, `order.cancelled`, `order.retried`, `stage.completed`, `stage.failed`, `stage.recovered`, `approval.requested` |
 
 * Publisher confirms are on and the connection reconnects automatically. Consumers use manual ack with `prefetch = WORKER_CONCURRENCY`.
 * **Business failures** such as a 4xx response or a SOAP fault are recorded and routed. They never go to the DLQ.
 * **Infrastructure failures** inside the handler (for example, the DB is down) are republished with a delay, up to 5 redeliveries, then dead-lettered. The DLQ can be inspected and replayed from Settings → System or through `/admin/dlq`.
 * **Stage retries** use the delay queues with exponential backoff (`backoff_ms × multiplier^(n-1)`, capped at `max_backoff_ms`).
 * **Idempotent consumption**: the unique `trigger_msg_id` stops a redelivered message from executing a stage twice.
+* **Worker crash recovery**: if a worker dies between claim (tx1) and record (tx2), RabbitMQ redelivers the unacked message to another instance, which finds the execution still `RUNNING`:
+  * younger than *timeout + 2s + `STALL_GRACE`*: its worker may still be busy, so the message is re-sent for when it must be done;
+  * older, retryable stage: taken over with a new `claim_token` and executed again (event `stage.recovered`). The dead worker's late result, if it ever arrives, fails the token check and is discarded;
+  * older, non-retryable stage: not run twice. The execution and order fail with *outcome unknown*, for an operator to check the target and skip or cancel.
+* **Graceful shutdown**: on SIGTERM a process stops taking messages, lets executing stages finish (`SHUTDOWN_TIMEOUT`) with a context that is not cancelled, then closes. Anything still unacked is requeued and recovered as above.
 * The memory broker (`BROKER=memory`) has the same semantics in-process, with timers for delays and no durability.
 
 ## 10. Order lifecycle API
@@ -432,7 +438,10 @@ Other measures: secret variables are write-only through the API and masked in st
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP_ENV` | development | label only |
+| `APP_ENV` | development | label; `production` (or `prod`) also turns the API docs off by default |
+| `API_DOCS_ENABLED` | on; off when `APP_ENV=production` | serve the Swagger UI (`/api/docs`) and the spec (`/api/openapi.yaml`). Off = both 404 and the UI hides its *API docs* link (`/config` → `api_docs`) |
+| `SHUTDOWN_TIMEOUT` | 30s | graceful drain on SIGTERM: HTTP requests and executing stages get this long to finish before the broker and DB pool close. Keep it below the orchestrator's kill grace |
+| `STALL_GRACE` | 30s | a running execution whose message is redelivered is taken over (or, if not retryable, failed) once older than its timeout + 2s + this |
 | `APP_MODE` | all | all / api / worker |
 | `HTTP_ADDR` | :8080 | listen address |
 | `DATABASE_URL` | local DSN | Postgres DSN (URL or key=value) |
@@ -509,7 +518,7 @@ New template filters go in `mapping/template.go`. New rule operators go in `rule
 
 ## 16. Operations, scaling & limits
 
-* **Scaling**: run N `worker` replicas plus M `api` replicas against the same Postgres and RabbitMQ. Order-level row locks (`SELECT … FOR UPDATE`) serialise concurrent messages for the same order.
+* **Scaling**: run N `worker` replicas plus M `api` replicas against the same Postgres and RabbitMQ. Order-level row locks (`SELECT … FOR UPDATE`) serialise concurrent messages for the same order. What makes several instances safe (migration lock, shared sign-in throttle, crash takeover, drain) is listed in [docs/OPERATIONS.md](docs/OPERATIONS.md#6-running-several-instances).
 * **Health**: `GET /api/v1/health` (DB ping); RabbitMQ management UI; `/admin/broker` for queue depths; the **Monitoring** page (`/api/v1/monitoring/*`, see [docs/OPERATIONS.md](docs/OPERATIONS.md#5-monitoring)).
 * **Telemetry storage** is bounded: everything older than the retention (default 48h) is deleted every 10 minutes, captured logs are also capped by row count. Engine data (`orders`, `stage_executions`, `order_events`) is *not* pruned by it.
 * **Data growth**: `stage_executions.raw_response` can be large. Archive or partition it by `created_at` in production.

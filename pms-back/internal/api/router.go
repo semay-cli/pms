@@ -68,11 +68,13 @@ func (s *Server) App() *fiber.App {
 	app.Post("/api/v1/auth/login", s.login)
 	app.Post("/api/v1/auth/refresh", s.refreshSession)
 	app.Post("/api/v1/auth/logout", s.logout)
-	app.Get("/api/openapi.yaml", func(c *fiber.Ctx) error {
-		c.Set(fiber.HeaderContentType, "application/yaml")
-		return c.Send(s.OpenAPI)
-	})
-	app.Get("/api/docs", swaggerUI)
+	if s.Cfg.APIDocs { // API_DOCS_ENABLED; off by default when APP_ENV=production
+		app.Get("/api/openapi.yaml", func(c *fiber.Ctx) error {
+			c.Set(fiber.HeaderContentType, "application/yaml")
+			return c.Send(s.OpenAPI)
+		})
+		app.Get("/api/docs", swaggerUI)
+	}
 
 	v1 := app.Group("/api/v1", s.Auth.Middleware(), s.idempotency())
 	admin := auth.Require(domain.RoleAdmin)

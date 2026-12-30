@@ -3,6 +3,7 @@ package telemetry
 import (
 	"context"
 	"fmt"
+	"maps"
 	"math"
 	"slices"
 	"strings"
@@ -267,13 +268,7 @@ func BuildOverview(ctx context.Context, ms MetricStore, ls LogStore, from, to ti
 			instances[x.Labels["instance"]] = true
 		}
 	}
-	ov.Instances = slices.Sorted(func(yield func(string) bool) {
-		for k := range instances {
-			if !yield(k) {
-				return
-			}
-		}
-	})
+	ov.Instances = append([]string{}, slices.Sorted(maps.Keys(instances))...)
 
 	// totals
 	sumGroups := func(gs []Group, keep func(map[string]string) bool) (cnt int64, merged Agg) {

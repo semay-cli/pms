@@ -403,7 +403,7 @@ function SettingsPanel({ s }: { s: MonitoringSettings }) {
             )
           })}
           <div className="text-slate-500">
-            Effective: keep <b>{s.retention_hours} h</b>, capture <b>{s.log_level}</b> and up{s.log_max_rows > 0 && <>, at most {fmtNum(s.log_max_rows)} log lines</>}. Flush every {s.flush_interval_seconds}s from <span className="font-mono">{s.instance}</span>.
+            Effective: keep <b>{s.retention_hours} h</b>, capture <b>{s.log_level}</b> and up{s.log_max_rows > 0 && !s.stores.logs?.external_retention && <>, at most {fmtNum(s.log_max_rows)} log lines</>}. Flush every {s.flush_interval_seconds}s from <span className="font-mono">{s.instance}</span>.
             {s.stored.last_pruned_at && <> Last cleanup {fmtAgo(s.stored.last_pruned_at)} ({s.stored.last_pruned_rows} rows).</>}
             {s.dropped_logs > 0 && <span className="text-amber-800"> {s.dropped_logs} log lines were dropped because the buffer was full.</span>}
           </div>

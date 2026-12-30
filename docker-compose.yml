@@ -98,9 +98,17 @@ services:
 
   backend:
     build: ./pms-back
+    # longer than SHUTDOWN_TIMEOUT, so executing stages can finish on
+    # `docker compose stop` / a rolling update before SIGKILL
+    stop_grace_period: 45s
     environment:
       APP_MODE: all
+      APP_ENV: ${APP_ENV:-development}
       HTTP_ADDR: ":8080"
+      # Swagger UI + spec; default on, off when APP_ENV=production
+      API_DOCS_ENABLED: ${API_DOCS_ENABLED:-}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-30s}
+      STALL_GRACE: ${STALL_GRACE:-30s}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       # containers: JSON to stdout for `docker compose logs`; add ",file" + a volume to keep files
       LOG_OUTPUT: ${LOG_OUTPUT:-stdout}

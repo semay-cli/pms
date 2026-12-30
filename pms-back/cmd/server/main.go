@@ -98,7 +98,9 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 			zap.Duration("retention", tel.Retention()), zap.String("capture_level", tel.LogLevel()), zap.String("instance", tel.Instance()))
 	}
 	if cfg.SeedDemo {
-		if err := seed.Run(ctx, st, cfg); err != nil {
+		// under a lock: instances starting together would race on the
+		// check-then-insert of the demo data
+		if err := db.WithLock(ctx, pool, "pms:seed:"+cfg.DBSchema, func() error { return seed.Run(ctx, st, cfg) }); err != nil {
 			log.Warn("demo seed failed", zap.Error(err))
 		}
 	}
@@ -110,6 +112,9 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 		if cfg.Mode != "all" {
 			log.Warn("BROKER=memory only works with APP_MODE=all (single process)")
 		}
+		// the queue lives in this process: other instances never see its
+		// messages and delayed retries are lost on restart
+		log.Warn("BROKER=memory: run a single instance only; use RabbitMQ to run several")
 	default:
 		rb, err := broker.NewRabbit(ctx, cfg.RabbitURL, cfg.RabbitPrefix, log)
 		if err != nil {
@@ -131,12 +136,20 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 	eng.DefaultChannel, eng.ChannelRequired = cfg.DefaultChannel, cfg.ChannelRequired
 	eng.Telemetry = tel
 
+	eng.StallGrace = cfg.StallGrace
+
 	errCh := make(chan error, 2)
+	consumerDone := make(chan struct{})
 	if cfg.Mode == "all" || cfg.Mode == "worker" {
 		go func() {
+			defer close(consumerDone)
 			log.Info("worker started", zap.Int("concurrency", cfg.WorkerConcurrency), zap.String("broker", cfg.Broker))
-			errCh <- b.Consume(ctx, eng.HandleMessage, cfg.WorkerConcurrency)
+			if err := b.Consume(ctx, eng.HandleMessage, cfg.WorkerConcurrency); err != nil {
+				errCh <- err
+			}
 		}()
+	} else {
+		close(consumerDone)
 	}
 
 	var app interface{ ShutdownWithTimeout(time.Duration) error }
@@ -167,13 +180,26 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 			return err
 		}
 	}
+	// Graceful drain: stop accepting HTTP requests, then wait for stages that
+	// are executing. The broker and the DB pool are closed (deferred) only
+	// after that, so in-flight work can record its result.
+	deadline := time.Now().Add(cfg.ShutdownTimeout)
 	if app != nil {
-		_ = app.ShutdownWithTimeout(10 * time.Second)
+		_ = app.ShutdownWithTimeout(cfg.ShutdownTimeout)
+	}
+	select {
+	case <-consumerDone:
+		log.Info("in-flight messages finished")
+	case <-time.After(time.Until(deadline)):
+		// unacked messages go back to the queue; another instance takes over
+		// the executions they started (see engine.recoverClaim)
+		log.Warn("shutdown timeout: stages still executing are left to other instances", zap.Duration("timeout", cfg.ShutdownTimeout))
 	}
 	return nil
 }
 
-// purgeIdempotencyKeys deletes expired Idempotency-Key records hourly.
+// purgeIdempotencyKeys deletes expired Idempotency-Key records and stale
+// sign-in attempt counters hourly.
 func purgeIdempotencyKeys(ctx context.Context, st *store.Store, log *zap.Logger) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
@@ -182,6 +208,9 @@ func purgeIdempotencyKeys(ctx context.Context, st *store.Store, log *zap.Logger)
 			log.Warn("purge idempotency keys failed", zap.Error(err))
 		} else if n > 0 {
 			log.Info("purged expired idempotency keys", zap.Int64("count", n))
+		}
+		if _, err := st.PurgeLoginAttempts(ctx, time.Hour); err != nil && ctx.Err() == nil {
+			log.Warn("purge login attempts failed", zap.Error(err))
 		}
 		select {
 		case <-ctx.Done():

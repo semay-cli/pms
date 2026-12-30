@@ -17,6 +17,15 @@ type Config struct {
 	HTTPAddr string
 	// UIDir: built UI (pms-ui/dist) served as a single-page app by this server; empty = API only
 	UIDir string
+	// APIDocs serves the Swagger UI (/api/docs) and the spec (/api/openapi.yaml).
+	// Default: on, except when APP_ENV=production.
+	APIDocs bool
+	// ShutdownTimeout bounds the graceful drain on SIGTERM: HTTP requests and
+	// stages already executing get this long to finish.
+	ShutdownTimeout time.Duration
+	// StallGrace: a running execution whose message is redelivered is taken
+	// over once it is older than the stage timeout plus this grace.
+	StallGrace time.Duration
 	// Mode selects which roles this process plays: "all" (API + worker),
 	// "api" (HTTP only) or "worker" (queue consumer only).
 	Mode string
@@ -125,11 +134,15 @@ func Load() Config {
 	_ = godotenv.Load()
 	_ = godotenv.Load("../.env")
 
+	appEnv := get("APP_ENV", "development")
 	return Config{
-		AppEnv:   get("APP_ENV", "development"),
-		HTTPAddr: get("HTTP_ADDR", ":8080"),
-		UIDir:    get("UI_DIR", ""),
-		Mode:     get("APP_MODE", "all"),
+		AppEnv:          appEnv,
+		APIDocs:         getBool("API_DOCS_ENABLED", !isProduction(appEnv)),
+		ShutdownTimeout: getDuration("SHUTDOWN_TIMEOUT", 30*time.Second),
+		StallGrace:      getDuration("STALL_GRACE", 30*time.Second),
+		HTTPAddr:        get("HTTP_ADDR", ":8080"),
+		UIDir:           get("UI_DIR", ""),
+		Mode:            get("APP_MODE", "all"),
 
 		DatabaseURL:   get("DATABASE_URL", "host=localhost user=bushu password=default@123 dbname=pms port=5432 sslmode=disable"),
 		DBSchema:      get("DB_SCHEMA", "pms"),
@@ -247,4 +260,13 @@ func getInt(k string, def int) int {
 		return def
 	}
 	return i
+}
+
+// isProduction reports whether APP_ENV names a production deployment.
+func isProduction(env string) bool {
+	switch strings.ToLower(strings.TrimSpace(env)) {
+	case "production", "prod":
+		return true
+	}
+	return false
 }

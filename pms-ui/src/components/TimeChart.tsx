@@ -64,7 +64,8 @@ export function TimeChart({ title, series, kind = 'line', unit = '', empty = 'No
 
   const xs = series[0]?.points.map((p) => p[0]) ?? []
   const n = xs.length
-  const hasData = series.some((s) => s.points.some((p) => p[1] !== null && p[1] !== 0))
+  // bars: an all-zero range is empty; lines (gauges): a sampled 0 is data
+  const hasData = series.some((s) => s.points.some((p) => p[1] !== null && (kind === 'line' || p[1] !== 0)))
   const stackTotals = xs.map((_, i) => series.reduce((a, s) => a + (s.points[i]?.[1] ?? 0), 0))
   const rawMax = kind === 'bar' ? Math.max(0, ...stackTotals) : Math.max(0, ...series.flatMap((s) => s.points.map((p) => p[1] ?? 0)))
   const yMax = niceMax(rawMax)
@@ -84,7 +85,7 @@ export function TimeChart({ title, series, kind = 'line', unit = '', empty = 'No
   }
 
   return (
-    <div className={cn('rounded-lg border border-slate-200 bg-white p-3', className)}>
+    <div className={cn('min-w-0 rounded-lg border border-slate-200 bg-white p-3', className)}>
       <div className="mb-1 flex items-center gap-2">
         <div className="flex-1 text-[13px] font-medium text-slate-800">{title}</div>
         <button
@@ -127,7 +128,7 @@ export function TimeChart({ title, series, kind = 'line', unit = '', empty = 'No
           </table>
         </div>
       ) : (
-        <div ref={setRef} className="relative">
+        <div ref={setRef} className="relative w-full min-w-0 overflow-hidden">
           {!hasData && <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-slate-400">{empty}</div>}
           <svg width={w} height={H} onPointerMove={onMove} onPointerLeave={() => setHover(null)} role="img" aria-label={title} className="block select-none">
             {ticks.map((t) => (

@@ -51,6 +51,7 @@ func (s *Server) publicConfig(c *fiber.Ctx) error {
 		"roles":            []string{domain.RoleAdmin, domain.RoleApprover, domain.RoleOperator, domain.RoleAPIClient},
 		"ui_allowed_roles": kc.UIRoles,
 		"login_mode":       s.Cfg.UILogin,
+		"api_docs":         s.Cfg.APIDocs,
 	})
 }
 

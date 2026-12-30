@@ -86,7 +86,7 @@ paths:
           description: OK
           content:
             application/json:
-              example: { keycloak_enabled: false, keycloak: { url: 'http://localhost:8180', realm: pms, client_id: pms-ui }, broker: rabbitmq }
+              example: { keycloak_enabled: false, keycloak: { url: 'http://localhost:8180', realm: pms, client_id: pms-ui }, broker: rabbitmq, app_env: development, login_mode: form, api_docs: true }
   /auth/login:
     post:
       tags: [System]
@@ -97,7 +97,7 @@ paths:
         * **Who may sign in:** users with a `UI_ALLOWED_ROLES` role; others get 403.
         * **On success:** returns a short-lived access token for `Authorization: Bearer` and sets the
           refresh token in an `HttpOnly`, `SameSite=Strict` cookie `pms_session` (path `/api/v1/auth`).
-        * **Throttling:** 5 failures per username + IP within 5 minutes block that pair for 5 minutes (429).
+        * **Throttling:** 5 failures per username + IP within 5 minutes block that pair for 5 minutes (429). Counted in the database, so the limit holds across all instances.
 
         For the console only. Integrating systems get tokens from Keycloak with their own client.
       requestBody:

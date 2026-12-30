@@ -59,6 +59,9 @@ type Engine struct {
 	ChannelRequired bool
 	// Telemetry records stage, message and lifecycle metrics (nil = off).
 	Telemetry *telemetry.Recorder
+	// StallGrace is added to a stage's timeout before a running execution
+	// whose message is redelivered is presumed abandoned (default 30s).
+	StallGrace time.Duration
 
 	versions sync.Map // published version id -> *domain.WorkflowVersion
 }
@@ -442,11 +445,12 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 		maxSteps = defaultMaxSteps
 	}
 
-	// ---- tx1: claim the stage
+	// ---- tx1: claim the stage (exec.ClaimToken fences this worker's result)
 	exec := &domain.StageExecution{OrderID: o.ID, StageKey: stage.Key, StageName: stage.Name, StageType: stage.Type, VersionRevision: &v.Revision,
 		Attempt: max(msg.Attempt, 1), RunSeq: msg.RunSeq, Status: domain.ExecRunning, IsCompensation: msg.Compensation, Actor: "system"}
+	exec.ClaimToken = uuid.NewString()
 	ob := &outbox{}
-	duplicate := false
+	duplicate, reclaimed := false, false
 	err = e.Store.Tx(ctx, func(tx pgx.Tx) error {
 		lo, err := e.Store.GetOrder(ctx, tx, o.ID, true)
 		if err != nil {
@@ -455,6 +459,24 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 		if !e.messageCurrent(lo, msg) {
 			duplicate = true
 			return nil
+		}
+		// A delivery of a message that already claimed an execution: finished
+		// (duplicate), still running on a live worker (check again later), or
+		// left running by a worker that died (take it over, see recoverClaim).
+		// Looked up first: a failed INSERT would abort the transaction.
+		prev, err := e.Store.ClaimByTrigger(ctx, tx, msg.ID)
+		if err != nil && !errors.Is(err, store.ErrNotFound) {
+			return err
+		}
+		if prev != nil && err == nil {
+			take, err := e.recoverClaim(ctx, tx, lo, stage, prev, exec, msg, ob)
+			if err != nil || !take {
+				duplicate = true
+				return err
+			}
+			reclaimed = true
+			o = lo
+			return e.Store.SaveOrder(ctx, tx, lo)
 		}
 		if lo.StepCount >= maxSteps && !msg.Compensation {
 			lo.Status, lo.Error, lo.FailedStageKey = domain.OrderFailed, fmt.Sprintf("max steps (%d) exceeded: possible loop", maxSteps), stage.Key
@@ -496,6 +518,9 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 	}
 
 	// ---- execute (outside any transaction)
+	if reclaimed {
+		log.Warn("stage taken over: its previous worker stopped while executing; running it again", zap.String("execution_id", exec.ID))
+	}
 	log.Info("stage started", zap.String("execution_id", exec.ID))
 	rctx := e.runtimeContext(ctx, o)
 	started := time.Now()
@@ -524,6 +549,14 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 			return err
 		}
 		fillExec(exec, res, inputs)
+		// fencing: another worker may have taken this execution over (we were
+		// presumed dead); then its result counts and ours is dropped
+		if cl, err := e.Store.ClaimOf(ctx, tx, exec.ID); err != nil {
+			return err
+		} else if cl.Status != domain.ExecRunning || cl.Token != exec.ClaimToken {
+			log.Warn("result discarded: this execution was taken over by another worker", zap.String("execution_id", exec.ID))
+			return nil
+		}
 		if lo.RunSeq != msg.RunSeq || (lo.Status == domain.OrderCancelled && !msg.Compensation) {
 			// cancelled/retried while executing: keep the log, discard routing
 			exec.Status = domain.ExecCancelled

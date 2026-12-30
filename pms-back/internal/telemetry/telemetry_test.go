@@ -298,7 +298,7 @@ func TestVictoriaLogs(t *testing.T) {
 	if len(got) != 1 || got[0].Fields["order_id"] != "O1" || !got[0].Time.Equal(at) {
 		t.Fatalf("logs: %+v", got)
 	}
-	if !strings.Contains(query, `level:in("error")`) || !strings.Contains(query, `i("a \"b\"")`) || !strings.Contains(query, "| limit 50") {
+	if !strings.Contains(query, `level:in("error")`) || !strings.Contains(query, `fields:~"(?i)a \"b\""`) || !strings.Contains(query, "| limit 50") {
 		t.Fatalf("query: %s", query)
 	}
 }

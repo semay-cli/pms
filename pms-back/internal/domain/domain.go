@@ -273,14 +273,16 @@ type Order struct {
 }
 
 type StageExecution struct {
-	ID              string          `json:"id"`
-	OrderID         string          `json:"order_id"`
-	StageKey        string          `json:"stage_key"`
-	StageName       string          `json:"stage_name"`
-	StageType       string          `json:"stage_type"`
-	Attempt         int             `json:"attempt"`
-	RunSeq          int             `json:"run_seq"`
-	VersionRevision *int            `json:"version_revision,omitempty"` // definition revision it ran with (live edits)
+	ID              string `json:"id"`
+	OrderID         string `json:"order_id"`
+	StageKey        string `json:"stage_key"`
+	StageName       string `json:"stage_name"`
+	StageType       string `json:"stage_type"`
+	Attempt         int    `json:"attempt"`
+	RunSeq          int    `json:"run_seq"`
+	VersionRevision *int   `json:"version_revision,omitempty"` // definition revision it ran with (live edits)
+	// ClaimToken fences the worker that owns a running execution (never exposed).
+	ClaimToken      string          `json:"-"`
 	Status          string          `json:"status"`
 	Outcome         string          `json:"outcome"`
 	Input           json.RawMessage `json:"input,omitempty"`

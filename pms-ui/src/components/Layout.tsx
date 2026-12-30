@@ -8,6 +8,7 @@ import { cn } from '@/lib/utils'
 export function Layout() {
   const { principal, authEnabled, logout, hasRole } = useAuth()
   const { data: approvals } = useQuery({ queryKey: ['approvals', 'pending', 'mine'], queryFn: () => api.approvals('pending', true), refetchInterval: 5000, enabled: hasRole('approver', 'operator') })
+  const { data: cfg } = useQuery({ queryKey: ['public-config'], queryFn: api.config, staleTime: Infinity })
   const nav = [
     { to: '/', label: 'Dashboard', icon: LayoutDashboard, show: true, end: true },
     { to: '/workflows', label: 'Workflows', icon: Workflow, show: hasRole('operator', 'approver', 'api_client') },
@@ -39,9 +40,11 @@ export function Layout() {
               {!!n.badge && <span className="rounded-full bg-amber-500 px-1.5 text-[10px] font-semibold text-white">{n.badge}</span>}
             </NavLink>
           ))}
-          <a href="/api/docs" target="_blank" rel="noreferrer" className="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm text-slate-600 hover:bg-slate-100">
-            <BookOpen className="h-4 w-4" />API docs
-          </a>
+          {cfg?.api_docs && (
+            <a href="/api/docs" target="_blank" rel="noreferrer" className="flex items-center gap-2.5 rounded-md px-2.5 py-1.5 text-sm text-slate-600 hover:bg-slate-100">
+              <BookOpen className="h-4 w-4" />API docs
+            </a>
+          )}
         </nav>
         <div className="border-t border-slate-100 p-3">
           <div className="flex items-center gap-1.5 text-[11px] text-slate-500">

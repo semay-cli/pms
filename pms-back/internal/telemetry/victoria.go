@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -125,7 +126,10 @@ type sample struct {
 
 // query runs an instant (step 0, at q.To) or range query.
 func (v *Victoria) query(ctx context.Context, expr string, q AggQuery) ([]sample, error) {
-	params := url.Values{"query": {expr}}
+	// nocache: the page asks for ranges ending "now"; skip the rollup cache so
+	// an answer never misses the newest flushes. New samples still become
+	// searchable only a few seconds after ingestion (VictoriaMetrics buffers).
+	params := url.Values{"query": {expr}, "nocache": {"1"}}
 	path := "/api/v1/query"
 	if q.Step > 0 {
 		path = "/api/v1/query_range"
@@ -381,7 +385,10 @@ func (v *VictoriaLogs) QueryLogs(ctx context.Context, q LogQuery) ([]LogEntry, e
 		parts = append(parts, "level:in("+strings.Join(quoted, ",")+")")
 	}
 	if t := strings.TrimSpace(q.Text); t != "" {
-		parts = append(parts, "i("+logsqlQuote(t)+")") // case-insensitive phrase in any field
+		// case-insensitive substring of the message, logger or fields (same as
+		// Postgres ILIKE); a bare LogsQL filter would only search _msg, by word
+		re := logsqlQuote("(?i)" + regexp.QuoteMeta(t))
+		parts = append(parts, fmt.Sprintf("(_msg:~%[1]s or logger:~%[1]s or fields:~%[1]s)", re))
 	}
 	query := strings.Join(parts, " ") + fmt.Sprintf(" | sort by (_time desc) | limit %d", q.Limit)
 	out := []LogEntry{}

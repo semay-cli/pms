@@ -67,7 +67,7 @@ when a status or route changed. If a change is intentional, update `expect` in `
 
    The engine's version cache is revalidated by `revision` (`Engine.Version`). Code that writes a version's graph must go through one of these two functions; never update `stages`/`transitions` of a non-draft directly.
 2. **State before messages.** Engine code fills an `outbox` inside a DB transaction and calls `flush` only after commit. Never publish inside a transaction or before commit.
-3. **Idempotent consumption.** Every claim inserts `stage_executions.trigger_msg_id` (unique). Keep new message types fenced the same way, or naturally idempotent.
+3. **Idempotent consumption.** Every claim inserts `stage_executions.trigger_msg_id` (unique) with a fresh `claim_token`; tx2 records a result only while the token still matches (another instance may have taken over an abandoned execution, `engine/recovery.go`). Keep new message types fenced the same way, or naturally idempotent.
 4. **run_seq fencing.** Operations that change the order's path (retry, cancel, skip) bump `orders.run_seq`. Messages carry `run_seq` and stale ones are dropped. New operations must do the same.
 5. **No I/O inside transactions.** Executors run between tx1 (claim) and tx2 (record). Don't move network calls into a tx.
 6. **Lock order.** Lock the order row first, then the task or execution (see `Decide`). Reversing it deadlocks.
@@ -79,6 +79,7 @@ when a status or route changed. If a change is intentional, update `expect` in `
 12. **Operator flags and channels are enforced in the engine**, not only in the UI: `Stage.CanRetry()` gates automatic retries plus Retry/Resume, `Stage.CanSkip()` gates Skip, and `Initiate` validates the channel. New operations that re-run or bypass a stage must check the same flags.
 13. **Idempotency.** Mutating endpoints go through the `Idempotency-Key` middleware. Handlers must stay deterministic for the same request and must not depend on being called twice. Initiate keys live on the order, scoped per channel.
 14. **Context shape is an API.** `order.*`, `steps.<key>.{status,outcome,request,response,meta,output,error,attempt,input}`, `vars.*`, `meta.*` (incl. `meta.channel`), `fn.*` are referenced by user-authored templates. Inside `$map` / `{{#each}}` loops the item alias (default `item`) and `loop.*` are added too. Additive changes only, and the resolver never re-evaluates resolved output: data containing `{{…}}` must stay data.
+15. **Several instances.** Never keep shared state in process memory (counters, locks, caches that aren't revalidated): use Postgres. One-off startup work goes through `db.WithLock`. Handlers must not use a context that shutdown cancels (the brokers pass `context.WithoutCancel`).
 
 ## 5. Common tasks
 

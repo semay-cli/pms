@@ -1,6 +1,6 @@
-# Operations: logging, idempotency, channels and stage controls
+# Operations: logging, idempotency, channels, stage controls, monitoring and scaling
 
-This guide covers five features that help you run and troubleshoot the engine:
+This guide covers six topics that help you run and troubleshoot the engine:
 
 | Feature | What it gives you | Configure in |
 |---|---|---|
@@ -9,6 +9,7 @@ This guide covers five features that help you run and troubleshoot the engine:
 | [Channels](#3-channels) | Every order records where it came from (web, mobile, partner…); only configured channels are accepted | Settings → **Order channels**, `/api/v1/channels`, `DEFAULT_CHANNEL`, `CHANNEL_REQUIRED` |
 | [Stage controls](#4-stage-controls-skippable--retryable) | Per stage: may operators skip it? may it be retried (automatically or manually)? | Builder → stage → **Reliability** tab |
 | [Monitoring](#5-monitoring) | Charts and tables of API traffic, stage executions, order events, runtime, plus searchable captured logs; kept 2 days by default | **Monitoring** page, `TELEMETRY_*` |
+| [Several instances](#6-running-several-instances) | Scale out behind a load balancer; crashes and rolling deploys don't lose or duplicate stage runs; API docs off in production | `APP_ENV`, `API_DOCS_ENABLED`, `SHUTDOWN_TIMEOUT`, `STALL_GRACE` |
 
 Code: `internal/logging`, `internal/api/idempotency.go`, `internal/api/router.go` (`requestLogger`), `internal/store/channels.go`,
 `Engine.Initiate` / `Retry` / `Skip` / `applyResult`, migration `0002_channels_idempotency_stage_flags.sql`.
@@ -271,6 +272,8 @@ With Docker: `docker compose --profile telemetry up -d victoriametrics victorial
 `VICTORIA_METRICS_URL=http://localhost:8428` and `VICTORIA_LOGS_URL=http://localhost:9428` (in compose:
 `http://victoriametrics:8428`, `http://victorialogs:9428`). The page works the same; queries go through the backend
 (MetricsQL / LogsQL), so the browser never talks to Victoria directly.
+New data shows up after the flush interval plus a few seconds while Victoria makes it searchable
+(up to ~15s for a series it has never seen), slightly later than with Postgres.
 
 Changing the retention on the page stores it in `telemetry_settings`; every process (API and workers) picks it up within
 a minute. Empty means the env default. File logs have their own limits: `LOG_FILE_MAX_SIZE_MB` × `LOG_FILE_MAX_BACKUPS`,
@@ -281,11 +284,35 @@ API: `GET /api/v1/monitoring/overview?range=1h`, `GET /monitoring/logs?range=1h&
 
 ---
 
-## 6. Tests covering this
+## 6. Running several instances
+
+Run as many copies as you like against **one Postgres and one RabbitMQ**: `APP_MODE=all` everywhere, or separate `api` and
+`worker` replicas. Every instance consumes from the same `work` queue, and any instance can serve any request.
+
+| Concern | How it is handled |
+|---|---|
+| Instances start together | Migrations and the demo seed run under a Postgres advisory lock (`db.WithLock`): one instance applies them, the others wait and then find nothing to do |
+| Two deliveries of one message | Unique `stage_executions.trigger_msg_id` plus the order row lock (unchanged) |
+| A worker crashes mid-stage (OOM, `kill -9`, node lost) | The unacked message goes back to the queue. The instance that receives it sees the execution still `RUNNING`, waits until it must be finished (stage timeout + 2s + `STALL_GRACE`), then **takes it over** (event `stage.recovered`) and runs it again. A stage marked *not retryable* is never run twice: the order fails with "outcome unknown" so an operator can check the target system and skip or cancel. Before this, such an order stayed `RUNNING` forever |
+| The dead worker comes back with a late result | Each claim has a `claim_token`; a result whose token no longer matches is discarded |
+| Rolling deploy / `docker stop` (SIGTERM) | The process stops taking messages and HTTP requests, lets executing stages finish (`SHUTDOWN_TIMEOUT`, default 30s), then closes. Before this, the stop cancelled in-flight HTTP calls and they were recorded as *business failures*. Set the orchestrator's kill grace above it (compose: `stop_grace_period: 45s`; Kubernetes: `terminationGracePeriodSeconds`) |
+| Sign-in brute force | Failure counters live in Postgres (`login_attempts`), so the limits (5 per user + IP, 50 per IP, in 5 minutes) hold across all instances instead of per process |
+| Workflow version cache | Revalidated against `workflow_versions.revision` on use, so a live edit on one instance is seen by all |
+| Monitoring | Every instance writes its own series (`instance` label) to the shared store; the page shows all of them. Instances on the **same host** with the same `APP_MODE` share the default label (`host:mode`): set `TELEMETRY_INSTANCE` to tell them apart |
+| `BROKER=memory` | The queue lives inside one process: **single instance only** (logged as a warning). Use RabbitMQ to scale |
+
+**API docs in production.** `/api/docs` (Swagger UI) and `/api/openapi.yaml` are served unless `API_DOCS_ENABLED=false`,
+and are off by default when `APP_ENV=production` (the production `Dockerfile` sets that). When off, both return 404 and the
+UI hides its *API docs* link. Set `API_DOCS_ENABLED=true` to keep them in production.
+
+---
+
+## 7. Tests covering this
 
 | What | Where |
 |---|---|
 | Flag defaults, channel rules, fingerprint canonicalisation, validation warning | `pms-back/internal/engine/features_test.go` |
 | Sinks, levels, JSON file output, context loggers | `pms-back/internal/logging/logging_test.go` |
+| Shared sign-in throttle (needs `PMS_TEST_DATABASE_URL`, skipped otherwise) | `pms-back/internal/store/login_attempts_test.go` |
 | Telemetry: aggregation under concurrency, log capture and levels, buffer drops, quantiles, overview building, VictoriaMetrics/VictoriaLogs wire formats | `pms-back/internal/telemetry/telemetry_test.go` |
 | End to end: channels accepted and rejected, key replay and key reuse (422), operation replay, locked stage | `./scripts/fixtures.sh run -tag channels`, `-tag idempotency`, `-tag operator-controls` |

@@ -83,6 +83,7 @@ func (m *Memory) Consume(ctx context.Context, handler Handler, concurrency int) 
 }
 
 func (m *Memory) handle(ctx context.Context, handler Handler, msg *domain.EngineMessage) {
+	ctx = context.WithoutCancel(ctx) // let an executing stage finish on shutdown (see Rabbit.dispatch)
 	err := func() (err error) {
 		defer func() {
 			if p := recover(); p != nil {

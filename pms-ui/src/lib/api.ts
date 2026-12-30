@@ -56,6 +56,8 @@ export interface PublicConfig {
   ui_allowed_roles?: string[]
   /** form = in-app sign-in page (default); redirect = Keycloak's login page */
   login_mode?: 'form' | 'redirect'
+  /** Swagger UI and the spec are served (API_DOCS_ENABLED; off in production by default) */
+  api_docs?: boolean
 }
 
 export const api = {
