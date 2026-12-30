@@ -484,6 +484,9 @@ You don't have to type this: click **Build list** under the body, pick the list,
 add a filter. The dialog shows the result against the sample data. For SOAP, repeat XML with
 `{{#each steps.load_lines.response.rows as row}}<Line code="{{row.sku}}"/>{{/each}}`. Details: TECHNICAL.md §5, "Building lists from lists".
 
+A working example of all of this is the seeded **List Building (demo)** workflow (`list_building`, scenarios `lb-quoted` and
+`lb-nothing-to-quote` in [FIXTURES.md](FIXTURES.md)). Open it in the builder and click a stage to see each technique.
+
 ### 7.4 Reshape or combine first (map stage)
 An *automatic → map* stage builds a new object from many sources, such as `build_quote` in §8. Its output then has one clean
 contract for the downstream services, and the same object can go to a REST body, an approval display and set_status metadata.

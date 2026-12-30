@@ -85,6 +85,7 @@ The stack must be running (`./scripts/dev.sh`, or Docker).
 | `inventory_restock` | REST GET with a templated path, a rule comparing two context values, a **map** stage that builds an object, a **delay** (order shows WAITING), passing a whole object into a JSON body, **log** | stock_level (REST GET) → needs_restock (decision) → build_po (map) → supplier_wait (delay 5s) → send_po (REST) → log_po (log) → restock_ordered / stock_ok |
 | `resilience_demo` | **Retries with exponential backoff**, a **failure transition** to a fallback, a DB query routed on the **`empty`** outcome | lookup_customer (DB) →(empty)→ unknown_customer (log) → flaky_call (REST, 4 retries) →(failure)→ fallback (map) → degraded; success → healthy |
 | `guarded_payment` | **Stage controls**: a capture stage that is **not retryable and not skippable**, `{{meta.channel}}` in a request body | capture_payment (REST; `simulate_status` picks the mock's answer) → send_receipt (REST, skippable, 2 retries) → paid (set_status PAID) |
+| `list_building` | **Building lists from lists**: `$map` with `$where`/`$to` over a REST list and DB rows, `loop.number`/`loop.first`, a nested list per row, `{{#each}}` in an XML and a text body, list filters (`pluck`, `unique`, `sum`, `where`, `join`) | catalog (REST list) → region_customers (DB rows; `empty` is fine) → shape (map) → has_lines (decision) → send_quote (REST JSON) → send_xml (REST raw XML) → summary_log (log) → quoted; no lines left → empty_quote |
 
 **Demo channels** (created by `seed`; see [OPERATIONS.md](OPERATIONS.md#3-channels)): `api` (default) and `web` (UI) from the migration, plus `mobile`,
 `partner` (order_fulfillment and credit_limit_review only), `batch` (inventory_restock only) and `legacy_pos` (disabled).
@@ -118,7 +119,6 @@ Scenarios without a `channel` use the default `api`.
 | `res-healthy` | resilience_demo | happy, resilience | COMPLETED / UPSTREAM_OK | Upstream healthy (fail_rate 0) → UPSTREAM_OK first time |
 | `res-flaky-retries` | resilience_demo | resilience | COMPLETED / UPSTREAM_OK or DEGRADED | 50% upstream failures → retries with backoff → usually UPSTREAM_OK (random) |
 | `res-fallback-degraded` | resilience_demo | resilience | COMPLETED / DEGRADED | Unknown customer (empty DB result) + upstream always down → fallback → DEGRADED |
-
 | `gp-paid-mobile` | guarded_payment | happy, channels, operator-controls | COMPLETED / PAID | Mobile app pays 120 EUR → capture → receipt → PAID |
 | `gp-capture-locked` | guarded_payment | failure, operator-controls | FAILED | Provider 503 → no automatic retry (stage not retryable) → FAILED; Olivia's retry and skip are both refused with 409 |
 | `ch-partner-order` | order_fulfillment | happy, channels, idempotency | COMPLETED / FULFILLED | Partner places a GOLD order; re-sending the same key returns the same order |
@@ -126,6 +126,8 @@ Scenarios without a `channel` use the default `api`.
 | `ch-disabled` | resilience_demo | channels, rejection | rejected 422 | Disabled channel `legacy_pos` |
 | `ch-unknown` | resilience_demo | channels, rejection | rejected 422 | Unknown channel `fax` |
 | `idem-key-reused` | resilience_demo | idempotency, resilience | COMPLETED / UPSTREAM_OK | Same idempotency key re-sent with a different payload → 422; the first order still completes |
+| `lb-quoted` | list_building | happy, mapping | COMPLETED / QUOTED | Catalog list + NA customer rows → zero-quantity line dropped and lines renumbered, low-stock reorder list, one notify entry per customer with the lines nested, XML via `#each` → QUOTED |
+| `lb-nothing-to-quote` | list_building | mapping | COMPLETED / EMPTY_QUOTE | Unknown region (DB `empty`) and only zero quantities → `$where` drops every line → EMPTY_QUOTE |
 | `ops-idempotent-retry` | order_fulfillment | happy, failure, idempotency | COMPLETED / FULFILLED | SOAP fault → FAILED → the retry is sent twice with one `Idempotency-Key` → executed once, the second answer is a replay |
 
 `res-flaky-retries` is random by design. It accepts UPSTREAM_OK or DEGRADED, and every other scenario is deterministic.

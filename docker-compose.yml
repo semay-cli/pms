@@ -81,6 +81,21 @@ services:
     ports: ["${MOCK_SOAP_HOST_PORT:-9002}:9002"]
     depends_on: { postgres: { condition: service_healthy } }
 
+  # Optional telemetry stores for the Monitoring page (`--profile telemetry`).
+  # Without them the backend keeps telemetry in Postgres. Pin the tags in production.
+  victoriametrics:
+    profiles: ["telemetry"]
+    image: victoriametrics/victoria-metrics:latest
+    command: ["-retentionPeriod=${TELEMETRY_VICTORIA_RETENTION:-2d}", "-storageDataPath=/storage"]
+    ports: ["${VICTORIA_METRICS_HOST_PORT:-8428}:8428"]
+    volumes: [vmdata:/storage]
+  victorialogs:
+    profiles: ["telemetry"]
+    image: victoriametrics/victoria-logs:latest
+    command: ["-retentionPeriod=${TELEMETRY_VICTORIA_RETENTION:-2d}", "-storageDataPath=/vlogs"]
+    ports: ["${VICTORIA_LOGS_HOST_PORT:-9428}:9428"]
+    volumes: [vldata:/vlogs]
+
   backend:
     build: ./pms-back
     environment:
@@ -116,6 +131,13 @@ services:
       UI_ALLOWED_ROLES: ${UI_ALLOWED_ROLES:-workflow_admin}
       UI_LOGIN: ${UI_LOGIN:-form}
       AUTH_COOKIE_SECURE: ${AUTH_COOKIE_SECURE:-false}
+      # Monitoring page: Postgres unless VICTORIA_METRICS_URL is set
+      # (with --profile telemetry: http://victoriametrics:8428 and http://victorialogs:9428)
+      TELEMETRY_ENABLED: ${TELEMETRY_ENABLED:-true}
+      TELEMETRY_RETENTION: ${TELEMETRY_RETENTION:-48h}
+      TELEMETRY_LOG_LEVEL: ${TELEMETRY_LOG_LEVEL:-info}
+      VICTORIA_METRICS_URL: ${VICTORIA_METRICS_URL:-}
+      VICTORIA_LOGS_URL: ${VICTORIA_LOGS_URL:-}
     ports: ["${BACKEND_HOST_PORT:-8080}:8080"]
     depends_on:
       postgres: { condition: service_healthy }
@@ -134,3 +156,5 @@ volumes:
   pgdata:
   rabbitdata:
   keycloakdata:
+  vmdata:
+  vldata:

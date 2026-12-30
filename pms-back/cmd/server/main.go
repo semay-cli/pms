@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
 
 	pmsapi "pms/api"
 	"pms/internal/api"
@@ -27,6 +28,7 @@ import (
 	"pms/internal/logging"
 	"pms/internal/seed"
 	"pms/internal/store"
+	"pms/internal/telemetry"
 )
 
 func main() {
@@ -39,6 +41,13 @@ func main() {
 		fmt.Fprintln(os.Stderr, "logging:", err)
 		os.Exit(2)
 	}
+	// telemetry: log lines are also captured for the Monitoring page. The
+	// recorder's own logger is the uncaptured one (no feedback loop).
+	base := log
+	tel := telemetry.NewFromConfig(cfg.Telemetry, cfg.Mode)
+	if tel != nil {
+		log = log.WithOptions(zap.WrapCore(func(c zapcore.Core) zapcore.Core { return zapcore.NewTee(c, tel.LogCore()) }))
+	}
 	// zap.L() for the few startup-only packages (auth, db, seed); the
 	// standard library logger (used by some dependencies) goes to zap too.
 	zap.ReplaceGlobals(log)
@@ -47,7 +56,7 @@ func main() {
 		zap.String("file", map[bool]string{true: lc.File}[contains(lc.Outputs, "file")]))
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	err = run(ctx, cfg, log)
+	err = run(ctx, cfg, log, base, tel)
 	stop()
 	if err != nil {
 		log.Error("fatal", zap.Error(err))
@@ -63,7 +72,7 @@ func contains(list []string, v string) bool {
 	return slices.Contains(list, v)
 }
 
-func run(ctx context.Context, cfg config.Config, log *zap.Logger) error {
+func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *telemetry.Recorder) error {
 	pool, err := db.Connect(ctx, cfg.DatabaseURL, cfg.DBSchema)
 	if err != nil {
 		return err
@@ -75,6 +84,19 @@ func run(ctx context.Context, cfg config.Config, log *zap.Logger) error {
 		}
 	}
 	st := store.New(pool)
+	if tel != nil {
+		stores, err := telemetry.OpenStores(cfg.Telemetry, pool)
+		if err != nil {
+			return err
+		}
+		tel.AddGauge(telemetry.RuntimeGauges)
+		tel.AddGauge(telemetry.PoolGauges(pool))
+		stop := tel.Start(ctx, stores, base.Named("telemetry"))
+		defer stop() // final flush, before the pool closes
+		mk, lk := tel.Backends()
+		log.Info("telemetry enabled", zap.String("metrics_store", mk), zap.String("logs_store", lk),
+			zap.Duration("retention", tel.Retention()), zap.String("capture_level", tel.LogLevel()), zap.String("instance", tel.Instance()))
+	}
 	if cfg.SeedDemo {
 		if err := seed.Run(ctx, st, cfg); err != nil {
 			log.Warn("demo seed failed", zap.Error(err))
@@ -107,6 +129,7 @@ func run(ctx context.Context, cfg config.Config, log *zap.Logger) error {
 	eng := engine.New(st, b, runner)
 	eng.Log = log.Named("engine")
 	eng.DefaultChannel, eng.ChannelRequired = cfg.DefaultChannel, cfg.ChannelRequired
+	eng.Telemetry = tel
 
 	errCh := make(chan error, 2)
 	if cfg.Mode == "all" || cfg.Mode == "worker" {
@@ -122,7 +145,8 @@ func run(ctx context.Context, cfg config.Config, log *zap.Logger) error {
 		if err != nil {
 			return err
 		}
-		srv := &api.Server{Cfg: cfg, Store: st, Engine: eng, Auth: a, Broker: b, OpenAPI: pmsapi.OpenAPISpec, Log: log.Named("http")}
+		srv := &api.Server{Cfg: cfg, Store: st, Engine: eng, Auth: a, Broker: b, OpenAPI: pmsapi.OpenAPISpec, Log: log.Named("http"),
+			Telemetry: tel}
 		go purgeIdempotencyKeys(ctx, st, log)
 		fapp := srv.App()
 		app = fapp

@@ -3,7 +3,7 @@
 // injects its dev principal.
 import type {
   ApprovalTask, Channel, Connection, Issue, Order, OrderEvent, Principal, StageExecution, StageRef, StageTypeInfo,
-  TestResult, Variable, VersionRevision, Workflow, WorkflowVersion,
+  TestResult, Variable, VersionRevision, Workflow, WorkflowVersion, MonitoringOverview, MonitoringSettings, LogLine,
 } from './types'
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''
@@ -119,6 +119,16 @@ export const api = {
   deleteVariable: (id: string) => del<void>(`/variables/${id}`),
 
   brokerStats: () => get<Record<string, any>>('/admin/broker'),
+
+  monitoringOverview: (range: string) => get<MonitoringOverview>(`/monitoring/overview?range=${encodeURIComponent(range)}`),
+  monitoringLogs: (q: { range: string; level?: string; q?: string; before?: number; limit?: number }) => {
+    const p = new URLSearchParams()
+    Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
+    return get<{ items: LogLine[]; limit: number; store: string }>(`/monitoring/logs?${p}`)
+  },
+  monitoringSettings: () => get<MonitoringSettings>('/monitoring/settings'),
+  saveMonitoringSettings: (b: { retention_hours: number; log_level: string }) => put<MonitoringSettings>('/monitoring/settings', b),
+  pruneMonitoring: () => post<{ before: string; metrics_deleted: number; logs_deleted: number }>('/monitoring/prune', {}),
   dlq: () => get<{ message: any; reason: string }[]>('/admin/dlq'),
   replayDlq: () => post<{ replayed: number }>('/admin/dlq/replay', {}),
 }

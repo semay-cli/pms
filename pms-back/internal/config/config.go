@@ -59,6 +59,23 @@ type Config struct {
 	// IdempotencyTTL is how long Idempotency-Key responses of operation
 	// endpoints (retry, cancel, skip, decisions, ...) are replayable.
 	IdempotencyTTL time.Duration
+
+	Telemetry TelemetryConfig
+}
+
+// TelemetryConfig drives the Monitoring page's data collection.
+type TelemetryConfig struct {
+	Enabled bool
+	// Store: postgres | victoria. Empty = victoria when VictoriaMetricsURL
+	// is set, otherwise postgres.
+	Store              string
+	VictoriaMetricsURL string
+	VictoriaLogsURL    string // empty in victoria mode = logs stay in Postgres
+	Retention          time.Duration
+	FlushInterval      time.Duration
+	LogLevel           string // lowest captured level (info|warn|error)
+	LogMaxRows         int    // Postgres row cap for captured logs (0 = none)
+	Instance           string // label of this process (default host:mode)
 }
 
 // LogConfig mirrors logging.Config (kept here so config has no zap import).
@@ -161,7 +178,36 @@ func Load() Config {
 		UILogin:          strings.ToLower(get("UI_LOGIN", "form")),
 		AuthCookieSecure: getBool("AUTH_COOKIE_SECURE", false),
 		IdempotencyTTL:   time.Duration(getInt("IDEMPOTENCY_TTL_HOURS", 24)) * time.Hour,
+
+		Telemetry: TelemetryConfig{
+			Enabled:            getBool("TELEMETRY_ENABLED", true),
+			Store:              strings.ToLower(get("TELEMETRY_STORE", "")),
+			VictoriaMetricsURL: get("VICTORIA_METRICS_URL", ""),
+			VictoriaLogsURL:    get("VICTORIA_LOGS_URL", ""),
+			Retention:          getDuration("TELEMETRY_RETENTION", 48*time.Hour),
+			FlushInterval:      getDuration("TELEMETRY_FLUSH_INTERVAL", 15*time.Second),
+			LogLevel:           strings.ToLower(get("TELEMETRY_LOG_LEVEL", "info")),
+			LogMaxRows:         getInt("TELEMETRY_LOG_MAX_ROWS", 500000),
+			Instance:           get("TELEMETRY_INSTANCE", ""),
+		},
 	}
+}
+
+// getDuration accepts Go durations ("48h", "90m") and whole days ("2d").
+func getDuration(k string, def time.Duration) time.Duration {
+	v := strings.TrimSpace(get(k, ""))
+	if v == "" {
+		return def
+	}
+	if d, ok := strings.CutSuffix(v, "d"); ok {
+		if n, err := strconv.Atoi(d); err == nil && n > 0 {
+			return time.Duration(n) * 24 * time.Hour
+		}
+	}
+	if d, err := time.ParseDuration(v); err == nil && d > 0 {
+		return d
+	}
+	return def
 }
 
 func get(k, def string) string {

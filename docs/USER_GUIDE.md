@@ -209,6 +209,11 @@ Sending the same `Idempotency-Key` again returns the same order and doesn't crea
 * **Workflow context** shows the live `steps.*`, `order.*` and `meta.*` data that later stages read.
 * **Audit trail** records every event with its actor: initiated, started, retry scheduled, approval requested, decided, cancelled, and so on.
 
+For the whole deployment rather than one order, open **Monitoring** (admins). Pick a range (15 min to 2 days by default),
+hover a chart for values or click its table icon for the numbers, and use the **Logs** panel to search captured log lines by
+order id, request id or stage. **Retention and storage** at the bottom sets how long data is kept (default 2 days) and shows how
+much is stored. See [OPERATIONS.md §5](OPERATIONS.md#5-monitoring).
+
 ## 10. Approvals
 
 **Approvals** lists pending tasks you can decide, based on your roles. Each card shows the instructions, the configured

@@ -65,6 +65,8 @@ tags:
   - name: Channels
     description: Order channels and which workflows each may initiate
   - name: Integration settings
+  - name: Monitoring
+    description: Telemetry collected by the server itself (Monitoring page). workflow_admin only.
   - name: System
 
 paths:
@@ -726,6 +728,78 @@ paths:
             application/json:
               schema: { type: object, properties: { status: { type: string }, workflows: { type: array, items: { type: string } } } }
 
+  /monitoring/overview:
+    get:
+      tags: [Monitoring]
+      summary: Telemetry for one time range (charts, totals, route/stage/workflow tables)
+      description: |
+        Counts per step (about 60 points, at least 1 minute), latency quantiles from fixed histogram buckets,
+        runtime gauges per server process. A panel that cannot be loaded is listed in `errors`; the rest is returned. Requires workflow_admin.
+      parameters:
+        - { name: range, in: query, schema: { type: string, default: 1h }, description: '5m..90d, e.g. 15m, 1h, 24h, 2d' }
+        - { name: from, in: query, schema: { type: string, format: date-time }, description: 'instead of range (RFC 3339)' }
+        - { name: to, in: query, schema: { type: string, format: date-time }, description: 'default now' }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { $ref: '#/components/schemas/MonitoringOverview' } } } }
+        '404': { description: Telemetry disabled, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /monitoring/logs:
+    get:
+      tags: [Monitoring]
+      summary: Captured log lines, newest first
+      parameters:
+        - { name: range, in: query, schema: { type: string, default: 1h } }
+        - { name: from, in: query, schema: { type: string, format: date-time } }
+        - { name: to, in: query, schema: { type: string, format: date-time } }
+        - { name: level, in: query, schema: { type: string, enum: [all, debug, info, warn, error] }, description: minimum level }
+        - { name: q, in: query, schema: { type: string }, description: 'substring of the message, logger or fields (case-insensitive)' }
+        - { name: limit, in: query, schema: { type: integer, default: 200, maximum: 1000 } }
+        - { name: before, in: query, schema: { type: integer }, description: 'Postgres store: only lines with id below this (paging)' }
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/LogLine' } }
+                  limit: { type: integer }
+                  store: { type: string, enum: [postgres, victorialogs] }
+  /monitoring/settings:
+    get:
+      tags: [Monitoring]
+      summary: Effective retention and capture level, stored overrides, defaults and storage usage
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: object, additionalProperties: true } } } }
+    put:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      tags: [Monitoring]
+      summary: Change retention / capture level (0 or "" = the env default)
+      description: Stored in telemetry_settings; every server process applies it within a minute.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                retention_hours: { type: integer, minimum: 0, maximum: 2160 }
+                log_level: { type: string, enum: ['', info, warn, error] }
+      responses:
+        '200': { description: The new settings (same shape as GET) }
+        '400': { description: Invalid value, content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+  /monitoring/prune:
+    post:
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      tags: [Monitoring]
+      summary: Delete telemetry older than the retention now (also runs every 10 minutes)
+      responses:
+        '200':
+          description: OK
+          content:
+            application/json:
+              schema: { type: object, properties: { before: { type: string, format: date-time }, metrics_deleted: { type: integer }, logs_deleted: { type: integer } } }
+
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer, bearerFormat: JWT }
@@ -796,6 +870,39 @@ components:
           schema: { $ref: '#/components/schemas/Error' }
           example: { error: 'Idempotency-Key "k-123" was already used for a different request (POST /api/v1/orders/6f1c.../cancel); use a new key', status: 422 }
   schemas:
+    MonitoringOverview:
+      type: object
+      properties:
+        from: { type: string, format: date-time }
+        to: { type: string, format: date-time }
+        step_seconds: { type: integer }
+        totals: { type: object, additionalProperties: { type: number }, description: 'http_requests, http_4xx, http_5xx, http_p95_ms, stage_runs, stage_failed, stage_p95_ms, events.<event>, logs.<level>, ...' }
+        series:
+          type: object
+          description: 'http_requests (by status), http_latency (p50/p95/p99), stage_runs (by result), stage_latency, order_events (by event), logs (by level), go_goroutines / go_heap_mb / db_conns_in_use / db_conns_total (by instance)'
+          additionalProperties:
+            type: array
+            items:
+              type: object
+              properties:
+                labels: { type: object, additionalProperties: { type: string } }
+                points: { type: array, items: { type: array, items: { type: number, nullable: true } }, description: '[unix ms, value]' }
+        routes: { type: array, items: { type: object, additionalProperties: true } }
+        stages: { type: array, items: { type: object, additionalProperties: true } }
+        workflows: { type: array, items: { type: object, additionalProperties: true } }
+        errors: { type: object, additionalProperties: { type: string } }
+        instances: { type: array, items: { type: string } }
+    LogLine:
+      type: object
+      properties:
+        id: { type: integer }
+        ts: { type: string, format: date-time }
+        level: { type: string }
+        logger: { type: string }
+        message: { type: string }
+        caller: { type: string }
+        instance: { type: string }
+        fields: { type: object, additionalProperties: true }
     OrderStatus:
       type: string
       enum: [PENDING, RUNNING, WAITING_APPROVAL, WAITING, COMPLETED, FAILED, CANCELLED]

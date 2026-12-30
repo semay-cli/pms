@@ -28,6 +28,9 @@ func Demos() []Demo {
 		{"guarded_payment", "Guarded Payment (demo)",
 			"Payment capture that must never run twice: the stage is not retryable and not skippable. A receipt stage stays skippable. Set simulate_status=503 to see it fail and stay locked.",
 			[]string{"demo", "operator-controls"}, GuardedPaymentDefinition},
+		{"list_building", "List Building (demo)",
+			"REST list + DB rows → $map with $where/$to (filter, pick and rename fields, loop.number) → nested lists in a JSON body → XML body via {{#each}} → list filters (pluck, unique, sum, where) in status metadata.",
+			[]string{"demo", "mapping", "lists"}, ListBuildingDefinition},
 	}
 }
 
@@ -352,6 +355,136 @@ func GuardedPaymentDefinition() *domain.WorkflowVersion {
 		Transitions: []domain.Transition{
 			tr("capture_payment", "send_receipt", "success", ""),
 			tr("send_receipt", "paid", "success", ""),
+		},
+	}
+}
+
+// ------------------------------------------------------------ list building
+
+// ListBuildingDefinition shows how request bodies are built from lists: a
+// REST list response and multi-row DB results are filtered, reshaped
+// ($map / $where / $to), nested, aggregated with list filters and rendered
+// into XML with {{#each}}.
+func ListBuildingDefinition() *domain.WorkflowVersion {
+	// Lines with a positive quantity, renumbered 1..n after filtering.
+	lines := `{"$map": "order.lines", "$as": "line", "$where": "{{line.qty | int | gt:0}}",
+  "$to": {"line_no": "{{loop.number}}", "sku": "{{line.sku}}", "quantity": "{{line.qty | int}}",
+          "note": "{{line.note | default:\"-\"}}", "tags": "{{line.tags | default:[]}}"}}`
+	// Catalog items under 100 available units, keeping three fields.
+	lowStock := `{"$map": "steps.catalog.output.items", "$as": "p", "$where": "{{p.available | lt:100}}",
+  "$to": {"sku": "{{p.sku}}", "available": "{{p.available}}", "warehouse": "{{p.warehouse}}"}}`
+
+	quoteBody := `{
+  "quote_id": "{{order.quote_id}}",
+  "customer_id": "{{order.customer_id}}",
+  "lines": "{{steps.shape.output.lines}}",
+  "reorder": {"$map": "steps.shape.output.low_stock", "$as": "p",
+              "$to": {"sku": "{{p.sku}}", "qty": "{{order.reorder_qty | default:100 | int}}", "ship_to": "{{p.warehouse}}"}},
+  "notify": {"$map": "steps.region_customers.response.rows", "$as": "c",
+             "$to": {"customer": "{{c.customer_id}}", "name": "{{c.name}}", "manager": "{{c.account_manager}}", "primary": "{{loop.first}}",
+                     "items": {"$map": "steps.shape.output.lines", "$as": "l", "$to": {"sku": "{{l.sku}}", "qty": "{{l.quantity}}"}}}},
+  "summary": {"skus": "{{steps.shape.output.skus}}", "total_units": "{{steps.shape.output.total_units}}",
+              "managers": "{{steps.shape.output.managers}}", "in_stock_skus": "{{steps.shape.output.in_stock_skus}}"}
+}`
+	xmlBody := `<Quote id="{{order.quote_id | xml}}" customer="{{order.customer_id | xml}}">
+{{#each steps.shape.output.lines as l}}  <Line no="{{loop.number}}" of="{{loop.count}}" sku="{{l.sku | xml}}" qty="{{l.quantity}}">{{#each l.tags as t}}<Tag>{{t | xml}}</Tag>{{/each}}</Line>
+{{/each}}</Quote>`
+
+	stages := []domain.Stage{
+		{
+			Key: "catalog", Name: "Catalog (REST list)", Type: domain.StageREST, Position: pos(0, 160),
+			Description: "GET /api/inventory returns a list of products: output.items",
+			RetryPolicy: domain.RetryPolicy{MaxRetries: 2, BackoffMS: 500, BackoffMultiplier: 2},
+			Config:      j(kv{"method": "GET", "url": "{{vars.MOCK_REST_URL}}/api/inventory", "auth": apiKeyAuth}),
+			Outputs:     []domain.Mapping{out("items", "$.data")},
+		},
+		{
+			Key: "region_customers", Name: "Customers in Region (DB rows)", Type: domain.StageDatabase, Position: pos(300, 160),
+			Description: "Several rows: response.rows. No rows (outcome 'empty') is fine: $map turns nothing into []",
+			Config: j(kv{"connection": "mock_lookup", "mode": "query",
+				"sql": "SELECT customer_id, name, tier, account_manager FROM customers WHERE active AND region = {{order.region}} ORDER BY customer_id"}),
+			Outputs: []domain.Mapping{out("count", "$.row_count")},
+		},
+		{
+			Key: "shape", Name: "Shape Lists (map)", Type: domain.StageAutomatic, Position: pos(600, 160),
+			Description: "$map with $where/$to plus list filters (pluck, unique, sum, where, join)",
+			Config: j(kv{"action": "map", "mappings": []kv{
+				pair("lines", lines),
+				pair("low_stock", lowStock),
+				pair("skus", `{{order.lines | pluck:sku | unique | join:","}}`),
+				pair("total_units", "{{order.lines | pluck:qty | sum}}"),
+				pair("managers", "{{steps.region_customers.response.rows | pluck:account_manager | unique}}"),
+				pair("in_stock_skus", "{{steps.catalog.output.items | where:available | pluck:sku}}"),
+			}}),
+		},
+		{
+			Key: "has_lines", Name: "Anything to Quote?", Type: domain.StageDecision, Position: pos(900, 160),
+			Config: j(kv{"default_branch": "empty_quote", "branches": []kv{
+				{"name": "quote", "label": "lines not empty", "condition": kv{"type": "group", "logic": "AND", "conditions": []kv{
+					{"type": "rule", "left": "steps.shape.output.lines", "operator": "not_empty"},
+				}}},
+			}}),
+		},
+		{
+			Key: "send_quote", Name: "Send Quote (JSON body with lists)", Type: domain.StageREST, Position: pos(1200, 60),
+			Description: "Nested $map: one notify entry per DB row, each with the quote lines",
+			Config:      j(kv{"method": "POST", "url": "{{vars.MOCK_REST_URL}}/api/echo", "body_mode": "json", "body": quoteBody}),
+			Outputs: []domain.Mapping{
+				out("lines", "$.body.lines"),
+				out("reorder", "$.body.reorder"),
+				out("notify", "$.body.notify"),
+			},
+		},
+		{
+			Key: "send_xml", Name: "Send Quote (XML via #each)", Type: domain.StageREST, Position: pos(1500, 60),
+			Description: "Raw body rendered with nested {{#each}} blocks and the xml filter",
+			Config: j(kv{"method": "POST", "url": "{{vars.MOCK_REST_URL}}/api/echo", "body_mode": "raw",
+				"content_type": "application/xml", "body": xmlBody}),
+			Outputs: []domain.Mapping{out("xml", "$.body")},
+		},
+		{
+			Key: "summary_log", Name: "Summary (text #each)", Type: domain.StageAutomatic, Position: pos(1800, 60),
+			Config: j(kv{"action": "log", "message": `Quote {{order.quote_id}}: {{#each steps.shape.output.lines as l sep=", "}}{{l.quantity}} x {{l.sku}}{{/each}}; reorder: {{steps.shape.output.low_stock | pluck:sku | join:"/" | default:"none"}}`}),
+		},
+		{
+			Key: "quoted", Name: "Quoted", Type: domain.StageAutomatic, Position: pos(2100, 60),
+			Config: j(kv{"action": "set_status", "business_status": "QUOTED", "metadata": []kv{
+				pair("line_count", "{{steps.send_quote.output.lines | length}}"),
+				pair("total_units", "steps.shape.output.total_units"),
+				pair("reorder_skus", "{{steps.send_quote.output.reorder | pluck:sku}}"),
+				pair("notified", "{{steps.send_quote.output.notify | pluck:customer}}"),
+			}}),
+		},
+		{
+			Key: "empty_quote", Name: "Nothing to Quote", Type: domain.StageAutomatic, Position: pos(1200, 320),
+			Config: j(kv{"action": "set_status", "business_status": "EMPTY_QUOTE", "metadata": []kv{
+				pair("skipped_skus", `{{order.lines | pluck:sku | join:","}}`),
+			}}),
+		},
+	}
+	return &domain.WorkflowVersion{
+		StartStageKey: "catalog",
+		Changelog:     "Seeded demo workflow",
+		Settings: domain.VersionSettings{
+			SamplePayload: j(kv{"quote_id": "Q-1001", "customer_id": "CUST-001", "region": "NA", "reorder_qty": 250,
+				"lines": []kv{
+					{"sku": "SKU-100", "qty": "3", "note": "rush"},
+					{"sku": "SKU-300", "qty": "0"},
+					{"sku": "SKU-400", "qty": "12", "tags": []string{"bulk", "pallet"}},
+				}}),
+			RequiredFields: []string{"quote_id", "lines"},
+		},
+		Stages: fill(stages),
+		Transitions: []domain.Transition{
+			tr("catalog", "region_customers", "success", ""),
+			tr("region_customers", "shape", "success", ""),
+			tr("region_customers", "shape", "empty", "no customers"),
+			tr("shape", "has_lines", "success", ""),
+			tr("has_lines", "send_quote", "quote", "lines"),
+			tr("has_lines", "empty_quote", "empty_quote", "none"),
+			tr("send_quote", "send_xml", "success", ""),
+			tr("send_xml", "summary_log", "success", ""),
+			tr("summary_log", "quoted", "*", ""),
 		},
 	}
 }

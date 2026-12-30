@@ -22,6 +22,7 @@ import (
 	"pms/internal/engine"
 	"pms/internal/logging"
 	"pms/internal/store"
+	"pms/internal/telemetry"
 )
 
 type Server struct {
@@ -33,6 +34,8 @@ type Server struct {
 	// OpenAPI spec bytes served at /api/openapi.yaml
 	OpenAPI []byte
 	Log     *zap.Logger
+	// Telemetry feeds the Monitoring page (nil = disabled).
+	Telemetry *telemetry.Recorder
 }
 
 func (s *Server) App() *fiber.App {
@@ -145,6 +148,13 @@ func (s *Server) App() *fiber.App {
 	v1.Post("/admin/dlq/replay", admin, s.replayDLQ)
 	v1.Post("/admin/seed", admin, s.seedDemo)
 
+	// ---- monitoring (telemetry)
+	v1.Get("/monitoring/overview", admin, s.monitoringOverview)
+	v1.Get("/monitoring/logs", admin, s.monitoringLogs)
+	v1.Get("/monitoring/settings", admin, s.monitoringSettings)
+	v1.Put("/monitoring/settings", admin, s.saveMonitoringSettings)
+	v1.Post("/monitoring/prune", admin, s.pruneMonitoring)
+
 	s.mountUI(app) // last: SPA fallback for every non-API GET
 	return app
 }
@@ -197,6 +207,8 @@ func (s *Server) requestLogger() fiber.Handler {
 			return nil
 		}
 		status := c.Response().StatusCode()
+		s.Telemetry.Observe(telemetry.MetricHTTP, float64(time.Since(start).Microseconds())/1000,
+			"method", c.Method(), "route", c.Route().Path, "status", telemetry.StatusClass(status))
 		fields := []zap.Field{zap.String("method", c.Method()), zap.String("path", path), zap.String("route", c.Route().Path),
 			zap.Int("status", status), zap.Duration("took_ms", time.Since(start)), zap.String("ip", c.IP())}
 		if p := auth.Principal(c); p != nil {

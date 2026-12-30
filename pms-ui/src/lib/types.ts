@@ -284,3 +284,58 @@ export interface Condition {
   right?: string
   right_type?: 'value' | 'path'
 }
+
+// ---------------------------------------------------------------- monitoring
+
+export interface MonitoringSeries {
+  labels: Record<string, string>
+  /** [unix ms, value]; null = no sample (gauges) */
+  points: [number, number | null][]
+}
+
+export interface MonitoringOverview {
+  from: string
+  to: string
+  step_seconds: number
+  totals: Record<string, number>
+  series: Record<string, MonitoringSeries[]>
+  routes: { method: string; route: string; count: number; errors: number; client_errors: number; avg_ms: number; p95_ms: number; max_ms: number }[]
+  stages: { workflow: string; stage: string; type: string; count: number; failed: number; avg_ms: number; p95_ms: number; max_ms: number }[]
+  workflows: { workflow: string; events: Record<string, number> }[]
+  errors?: Record<string, string>
+  instances: string[]
+}
+
+export interface LogLine {
+  id?: number
+  ts: string
+  level: string
+  logger?: string
+  message: string
+  caller?: string
+  instance?: string
+  fields?: Record<string, unknown>
+}
+
+export interface TelemetryUsage {
+  kind: string
+  rows: number
+  bytes: number
+  oldest?: string
+  external_retention?: boolean
+  endpoint?: string
+  error?: string
+}
+
+export interface MonitoringSettings {
+  enabled: boolean
+  retention_hours: number
+  log_level: string
+  stored: { retention_hours: number; log_level: string; updated_by?: string; updated_at: string; last_pruned_at?: string; last_pruned_rows: number }
+  defaults: { retention_hours: number; log_level: string }
+  flush_interval_seconds: number
+  log_max_rows: number
+  instance: string
+  dropped_logs: number
+  stores: { metrics?: TelemetryUsage; logs?: TelemetryUsage }
+}

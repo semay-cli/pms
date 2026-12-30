@@ -1,6 +1,6 @@
 import { NavLink, Outlet } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
-import { LayoutDashboard, Workflow, PackageSearch, Inbox, Settings, LogOut, ShieldCheck, ShieldOff, BookOpen } from 'lucide-react'
+import { LayoutDashboard, Workflow, PackageSearch, Inbox, Settings, LogOut, ShieldCheck, ShieldOff, BookOpen, Gauge } from 'lucide-react'
 import { useAuth } from '@/lib/auth'
 import { api } from '@/lib/api'
 import { cn } from '@/lib/utils'
@@ -13,6 +13,7 @@ export function Layout() {
     { to: '/workflows', label: 'Workflows', icon: Workflow, show: hasRole('operator', 'approver', 'api_client') },
     { to: '/orders', label: 'Orders', icon: PackageSearch, show: hasRole('operator', 'approver', 'api_client') },
     { to: '/approvals', label: 'Approvals', icon: Inbox, show: hasRole('approver', 'operator'), badge: approvals?.length },
+    { to: '/monitoring', label: 'Monitoring', icon: Gauge, show: hasRole('workflow_admin') },
     { to: '/settings', label: 'Settings', icon: Settings, show: hasRole('workflow_admin') },
   ]
   return (

@@ -72,12 +72,15 @@ flowchart TD
   broker["broker<br/>rabbit · memory"]
   db["db<br/>pool · migrations"]
   seed["seed<br/>demo data"]
+  telemetry["telemetry<br/>metrics · log capture · pg / victoria"]
   config["config"]
   logging["logging<br/>zap sinks · ctx loggers"]
   domain["domain<br/>types & constants"]
   apispec["api/ (embed)<br/>openapi.yaml"]
 
-  main --> config & logging & db & store & broker & executor & engine & auth & api & seed
+  main --> config & logging & db & store & broker & executor & engine & auth & api & seed & telemetry
+  api & engine --> telemetry
+  telemetry --> config
   api & engine --> logging
   api --> engine & store & auth & broker & executor & apispec
   engine --> store & broker & executor & mapping
@@ -98,6 +101,7 @@ flowchart TD
 | `executor` | Talking to the outside world for one stage; resolve/dry-run/mock | Touching the orders tables |
 | `store` | SQL & row mapping | Deciding what the next state is |
 | `mapping` / `rules` / `xmljson` | Pure, side-effect-free data transformation | I/O |
+| `telemetry` | Aggregating metrics, capturing log lines, its own tables / Victoria, retention | Blocking or failing a request; labels with ids |
 | `broker` | Transport, delays, DLQ, reconnect | Interpreting message content |
 | `logging` | Building the zap logger (stdout/stderr/rotating file), carrying request/message scoped loggers in `ctx` | Deciding what to log |
 

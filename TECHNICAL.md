@@ -74,7 +74,8 @@ Workers are stateless. To scale out, run more `worker` replicas.
 | `broker` | `Broker` interface; RabbitMQ (topology, confirms, reconnect, delay queues, DLQ) and in-memory implementations |
 | `auth` | JWT validation against Keycloak JWKS, role extraction, dev principal when disabled |
 | `api` | Fiber router, handlers, RBAC guards, OpenAPI/Swagger serving |
-| `seed` | Demo data: mock_lookup schema, variables, connection, the 4 demo workflows (`POST /admin/seed` or `SEED_DEMO`). Demo *orders* come from `cmd/fixtures` via the API |
+| `telemetry` | Monitoring page data: in-memory metric aggregation (HTTP, stages, engine messages, lifecycle events, runtime/DB-pool gauges), a zap core that captures log lines, storage in Postgres or VictoriaMetrics/VictoriaLogs, retention pruning, overview queries |
+| `seed` | Demo data: mock_lookup schema, variables, connection, the demo workflows (`POST /admin/seed` or `SEED_DEMO`). Demo *orders* come from `cmd/fixtures` via the API |
 
 See [CODEBASE_WORKFLOW.md](CODEBASE_WORKFLOW.md) for diagrams.
 
@@ -96,6 +97,9 @@ Schema `pms`. Migrations live in `internal/db/migrations` and are applied at sta
 | `approval_tasks` | order/stage/execution, title, instructions, approver_roles[], display jsonb, require_comment, due_at, timeout_action, status, decided_by/at, comment |
 | `order_events` | Append-only audit trail: type, stage_key, message, data, actor |
 | `channels` | Order sources: key, name, `enabled`, `allowed_workflows[]` (empty = any). Seeded: `api` (default), `web` |
+| `telemetry_metrics` | Monitoring: one row per (metric, labels, instance, minute): count, sum, max, histogram `buckets[]`. Deleted after the retention |
+| `telemetry_logs` | Monitoring: captured log lines (ts, level, logger, message, caller, instance, fields jsonb). Deleted after the retention / row cap |
+| `telemetry_settings` | One row: retention and capture-level overrides from the UI, last cleanup |
 | `idempotency_keys` | `Idempotency-Key` responses of operation endpoints: (scope, key), fingerprint, state, stored status/body, `expires_at` |
 
 `stages` also has `skippable` and `retryable` (both default `true`). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
@@ -455,6 +459,13 @@ Other measures: secret variables are write-only through the API and masked in st
 | `LOG_HTTP_REQUESTS` | writes | API requests logged at info: all / writes / errors / none |
 | `DEFAULT_CHANNEL` / `CHANNEL_REQUIRED` | api / false | channel for initiate requests without one / reject those instead |
 | `IDEMPOTENCY_TTL_HOURS` | 24 | how long operation responses are replayable for an `Idempotency-Key` |
+| `TELEMETRY_ENABLED` | true | collect metrics and log lines for the Monitoring page |
+| `TELEMETRY_RETENTION` | 48h | delete telemetry older than this (`48h`, `7d`…); the Monitoring page can override it (`telemetry_settings`) |
+| `TELEMETRY_STORE` | *(auto)* | `postgres` or `victoria`; empty = `victoria` when `VICTORIA_METRICS_URL` is set, else `postgres` |
+| `VICTORIA_METRICS_URL` / `VICTORIA_LOGS_URL` | *(empty)* | VictoriaMetrics / VictoriaLogs base URLs. Without a logs URL, captured logs stay in Postgres. Retention is then the stores' `-retentionPeriod` |
+| `TELEMETRY_LOG_LEVEL` | info | lowest log level copied to the Monitoring page (stdout/file logging is unaffected) |
+| `TELEMETRY_LOG_MAX_ROWS` | 500000 | Postgres: keep at most this many captured log lines (0 = no cap) |
+| `TELEMETRY_FLUSH_INTERVAL` / `TELEMETRY_INSTANCE` | 15s / host:mode | how often aggregates are written; the label of this process |
 
 The UI reads auth settings at runtime from `GET /api/v1/config`, so the same build works with auth on or off. `VITE_PROXY_TARGET` changes the dev proxy target.
 
@@ -499,6 +510,7 @@ New template filters go in `mapping/template.go`. New rule operators go in `rule
 ## 16. Operations, scaling & limits
 
 * **Scaling**: run N `worker` replicas plus M `api` replicas against the same Postgres and RabbitMQ. Order-level row locks (`SELECT … FOR UPDATE`) serialise concurrent messages for the same order.
-* **Health**: `GET /api/v1/health` (DB ping); RabbitMQ management UI; `/admin/broker` for queue depths.
+* **Health**: `GET /api/v1/health` (DB ping); RabbitMQ management UI; `/admin/broker` for queue depths; the **Monitoring** page (`/api/v1/monitoring/*`, see [docs/OPERATIONS.md](docs/OPERATIONS.md#5-monitoring)).
+* **Telemetry storage** is bounded: everything older than the retention (default 48h) is deleted every 10 minutes, captured logs are also capped by row count. Engine data (`orders`, `stage_executions`, `order_events`) is *not* pruned by it.
 * **Data growth**: `stage_executions.raw_response` can be large. Archive or partition it by `created_at` in production.
 * **Known limits**: no parallel branches (fan-out/join) yet; a stage executes one call; global variables are not versioned; the memory broker isn't durable.

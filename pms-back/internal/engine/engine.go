@@ -32,6 +32,7 @@ import (
 	"pms/internal/logging"
 	"pms/internal/mapping"
 	"pms/internal/store"
+	"pms/internal/telemetry"
 )
 
 var (
@@ -56,6 +57,8 @@ type Engine struct {
 	// ChannelRequired rejects such requests instead.
 	DefaultChannel  string
 	ChannelRequired bool
+	// Telemetry records stage, message and lifecycle metrics (nil = off).
+	Telemetry *telemetry.Recorder
 
 	versions sync.Map // published version id -> *domain.WorkflowVersion
 }
@@ -121,6 +124,10 @@ func (e *Engine) flush(ctx context.Context, ob *outbox) {
 	}
 	for _, ev := range ob.events {
 		logLifecycle(log, ev)
+		if p, ok := ev.payload.(map[string]any); ok {
+			e.Telemetry.Inc(telemetry.MetricEvents, "event", ev.key, "workflow", fmt.Sprint(orBlank(p["workflow_key"])),
+				"channel", fmt.Sprint(orBlank(p["channel"])))
+		}
 		if err := e.Broker.PublishEvent(ctx, ev.key, ev.payload); err != nil {
 			log.Debug("event publish failed", zap.String("event", ev.key), zap.Error(err))
 		}
@@ -379,6 +386,11 @@ func (e *Engine) HandleMessage(ctx context.Context, msg *domain.EngineMessage) e
 	default:
 		err = fmt.Errorf("%w: unknown message type %q", broker.ErrPoison, msg.Type)
 	}
+	result := "ok"
+	if err != nil {
+		result = "error"
+	}
+	e.Telemetry.Observe(telemetry.MetricMessages, float64(time.Since(start).Microseconds())/1000, "type", msg.Type, "result", result)
 	if err != nil {
 		// infrastructure failure: the broker redelivers or dead-letters it
 		log.Error("message handling failed", zap.Duration("took_ms", time.Since(start)), zap.Error(err))
@@ -488,6 +500,8 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 	rctx := e.runtimeContext(ctx, o)
 	started := time.Now()
 	res, inputs := e.Runner.Run(ctx, stage, rctx, false, nil)
+	e.Telemetry.Observe(telemetry.MetricStage, float64(time.Since(started).Microseconds())/1000,
+		"workflow", o.WorkflowKey, "stage", stage.Key, "type", stage.Type, "result", res.Status)
 	resFields := []zap.Field{zap.String("execution_id", exec.ID), zap.String("result", res.Status), zap.String("outcome", res.Outcome),
 		zap.Duration("took_ms", time.Since(started))}
 	if code, ok := res.Meta["status_code"]; ok {
@@ -898,4 +912,11 @@ func (e *Engine) resumeDelayed(ctx context.Context, msg *domain.EngineMessage) e
 	}
 	e.flush(ctx, ob)
 	return nil
+}
+
+func orBlank(v any) any {
+	if v == nil {
+		return ""
+	}
+	return v
 }

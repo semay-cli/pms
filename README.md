@@ -23,7 +23,7 @@ templates, response extractors, routing rules and approval rules are all data.
 | Document | For |
 |---|---|
 | [docs/FIXTURES.md](docs/FIXTURES.md) | **Start here**: the demo workflows, fake users, fake customers, the end-to-end scenarios (seed + regression run), and SQL to follow them in the database |
-| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Troubleshooting and operating: zap logging (stdout/file, fields, jq recipes), idempotency (`Idempotency-Key`), order channels, and the per-stage skippable/retryable controls |
+| [docs/OPERATIONS.md](docs/OPERATIONS.md) | Troubleshooting and operating: zap logging (stdout/file, fields, jq recipes), idempotency (`Idempotency-Key`), order channels, the per-stage skippable/retryable controls, and the **Monitoring** page (telemetry in Postgres or VictoriaMetrics, 2-day retention) |
 | [docs/WORKFLOW_DATA_GUIDE.md](docs/WORKFLOW_DATA_GUIDE.md) | Building workflows on the mock services, chaining one service's response into the next, and the exact request/response/context at order start, at every stage and between stages (with an importable tutorial workflow) |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Walkthrough: build a workflow in the UI, test stages, run & monitor orders, approvals |
 | [TECHNICAL.md](TECHNICAL.md) | Architecture, data model, engine semantics, stage configuration reference, templating, reliability, security, configuration |
@@ -102,7 +102,7 @@ Requirements: Go 1.27+, Node 22+, PostgreSQL, and RabbitMQ (or set `BROKER=memor
 ```bash
 cp .env.example .env        # DATABASE_URL = host=localhost user=bushu password=… dbname=pms
 ./scripts/dev.sh --seed     # first time: builds and starts mock-rest :9001, mock-soap :9002, backend :8080, UI :5173,
-                            # then installs 4 demo workflows + 22 demo orders (fake users, fake customers)
+                            # then installs 6 demo workflows + one demo order per scenario (fake users, fake customers)
 ./scripts/dev.sh            # every later start: nothing is seeded
                             # logs: .dev/logs/*.log   ·   Ctrl+C stops everything
                             # KEYCLOAK_ENABLED=true: also starts the Keycloak container (login at :8180)

@@ -1119,6 +1119,90 @@
         ]
       },
       "channel": "mobile"
+    },
+    {
+      "name": "lb-quoted",
+      "workflow": "list_building",
+      "tags": [
+        "happy",
+        "mapping"
+      ],
+      "actor": "pete.planner",
+      "title": "Catalog list + NA customer rows → lines filtered and renumbered, nested notify lists, XML via #each → QUOTED",
+      "payload": {
+        "quote_id": "Q-1001",
+        "customer_id": "CUST-001",
+        "region": "NA",
+        "reorder_qty": 250,
+        "lines": [
+          {
+            "sku": "SKU-100",
+            "qty": "3",
+            "note": "rush"
+          },
+          {
+            "sku": "SKU-300",
+            "qty": "0"
+          },
+          {
+            "sku": "SKU-400",
+            "qty": "12",
+            "tags": [
+              "bulk",
+              "pallet"
+            ]
+          }
+        ]
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "QUOTED",
+        "path": [
+          "catalog",
+          "region_customers",
+          "shape",
+          "has_lines",
+          "send_quote",
+          "send_xml",
+          "summary_log",
+          "quoted"
+        ]
+      }
+    },
+    {
+      "name": "lb-nothing-to-quote",
+      "workflow": "list_building",
+      "tags": [
+        "mapping"
+      ],
+      "actor": "pete.planner",
+      "title": "Unknown region (DB 'empty') and only zero quantities → $where drops every line → EMPTY_QUOTE",
+      "payload": {
+        "quote_id": "Q-1002",
+        "customer_id": "CUST-002",
+        "region": "MARS",
+        "lines": [
+          {
+            "sku": "SKU-100",
+            "qty": "0"
+          },
+          {
+            "sku": "SKU-200",
+            "qty": 0
+          }
+        ]
+      },
+      "expect": {
+        "status": "COMPLETED",
+        "business_status": "EMPTY_QUOTE",
+        "path": [
+          "catalog",
+          "region_customers",
+          "shape",
+          "has_lines",
+          "empty_quote"
+        ]
+      }
     }
   ]
 }

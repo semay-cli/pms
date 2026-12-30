@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"os"
@@ -356,8 +357,13 @@ func (s *server) echo(w http.ResponseWriter, r *http.Request) {
 	}) {
 		return
 	}
+	// JSON bodies come back parsed; anything else (XML, text) comes back as a string.
 	var body any
-	_ = json.NewDecoder(r.Body).Decode(&body)
+	if raw, _ := io.ReadAll(io.LimitReader(r.Body, 1<<20)); len(raw) > 0 {
+		if json.Unmarshal(raw, &body) != nil {
+			body = string(raw)
+		}
+	}
 	headers := map[string]string{}
 	for k := range r.Header {
 		headers[k] = r.Header.Get(k)

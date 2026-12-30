@@ -1,6 +1,6 @@
 # Operations: logging, idempotency, channels and stage controls
 
-This guide covers four features that help you run and troubleshoot the engine:
+This guide covers five features that help you run and troubleshoot the engine:
 
 | Feature | What it gives you | Configure in |
 |---|---|---|
@@ -8,6 +8,7 @@ This guide covers four features that help you run and troubleshoot the engine:
 | [Idempotency](#2-idempotency) | Safe client retries: a repeated request runs once and gets the same answer | `Idempotency-Key` header, `IDEMPOTENCY_TTL_HOURS` |
 | [Channels](#3-channels) | Every order records where it came from (web, mobile, partner…); only configured channels are accepted | Settings → **Order channels**, `/api/v1/channels`, `DEFAULT_CHANNEL`, `CHANNEL_REQUIRED` |
 | [Stage controls](#4-stage-controls-skippable--retryable) | Per stage: may operators skip it? may it be retried (automatically or manually)? | Builder → stage → **Reliability** tab |
+| [Monitoring](#5-monitoring) | Charts and tables of API traffic, stage executions, order events, runtime, plus searchable captured logs; kept 2 days by default | **Monitoring** page, `TELEMETRY_*` |
 
 Code: `internal/logging`, `internal/api/idempotency.go`, `internal/api/router.go` (`requestLogger`), `internal/store/channels.go`,
 `Engine.Initiate` / `Retry` / `Skip` / `applyResult`, migration `0002_channels_idempotency_stage_flags.sql`.
@@ -228,10 +229,63 @@ not retried, and an order whose Retry and Skip are both refused. Fixture scenari
 
 ---
 
-## 5. Tests covering this
+## 5. Monitoring
+
+The **Monitoring** page (admins only) shows what this deployment has been doing over a chosen range (15 minutes to the retention):
+
+* **Tiles**: API requests, 5xx rate, API p95, stage runs and failure rate, stage p95, orders started/failed, warning and error log lines.
+* **Charts** (hover for values, the table icon shows the numbers): API requests per step by status class, API latency p50/p95/p99,
+  stage executions by result, stage duration, order lifecycle events, log lines by level, and per server process: goroutines,
+  heap, DB connections in use.
+* **Tables**: busiest API routes (calls, 4xx, 5xx, avg/p95/max ms), stages with the most failures, orders by workflow.
+* **Logs**: captured log lines, newest first, filtered by minimum level and a search over the message and fields
+  (paste an `order_id`, `request_id` or stage key). Click a line for all its fields.
+* **Retention and storage**: how long data is kept, which log levels are captured, how many rows / bytes are stored, and
+  **Delete expired now**.
+
+### What is collected
+
+| Metric | Labels | Recorded in |
+|---|---|---|
+| `http_requests` (ms histogram) | method, route pattern (not the raw path), status class | API middleware |
+| `stage_executions` (ms histogram, executor time only) | workflow, stage, type, result | engine, after the executor returns |
+| `engine_messages` (ms histogram) | message type, ok/error | engine message handler |
+| `order_events` (counter) | event (`order.*`, `stage.*`, `approval.*`), workflow, channel | engine, after commit |
+| `go_goroutines`, `go_heap_mb`, `db_conns_in_use`, `db_conns_total` (gauges) | instance | sampled at every flush |
+
+Labels never contain ids, so the number of series stays bounded. Log lines are copied from zap (same lines as stdout/file,
+from `TELEMETRY_LOG_LEVEL` up, default `info`) with their structured fields. Like file logs, they never contain secrets.
+
+Data is aggregated in memory and written every `TELEMETRY_FLUSH_INTERVAL` (15s): one row per series, process and minute.
+Recording never blocks a request: if the log buffer (10 000 lines) fills up between flushes, lines are dropped and counted
+(shown on the page).
+
+### Where it is stored, and how long
+
+| Setup | Metrics | Logs | Retention |
+|---|---|---|---|
+| default | Postgres `telemetry_metrics` | Postgres `telemetry_logs` | `TELEMETRY_RETENTION` (48h) or the value set on the page; cleanup every 10 min in batches; logs also capped at `TELEMETRY_LOG_MAX_ROWS` |
+| `VICTORIA_METRICS_URL` set | VictoriaMetrics | Postgres (or VictoriaLogs when `VICTORIA_LOGS_URL` is set) | VictoriaMetrics / VictoriaLogs `-retentionPeriod` (compose: 2d); Postgres logs as above |
+
+With Docker: `docker compose --profile telemetry up -d victoriametrics victorialogs`, then set
+`VICTORIA_METRICS_URL=http://localhost:8428` and `VICTORIA_LOGS_URL=http://localhost:9428` (in compose:
+`http://victoriametrics:8428`, `http://victorialogs:9428`). The page works the same; queries go through the backend
+(MetricsQL / LogsQL), so the browser never talks to Victoria directly.
+
+Changing the retention on the page stores it in `telemetry_settings`; every process (API and workers) picks it up within
+a minute. Empty means the env default. File logs have their own limits: `LOG_FILE_MAX_SIZE_MB` × `LOG_FILE_MAX_BACKUPS`,
+`LOG_FILE_MAX_AGE_DAYS`.
+
+API: `GET /api/v1/monitoring/overview?range=1h`, `GET /monitoring/logs?range=1h&level=warn&q=…`,
+`GET|PUT /monitoring/settings`, `POST /monitoring/prune` (workflow_admin). Turn everything off with `TELEMETRY_ENABLED=false`.
+
+---
+
+## 6. Tests covering this
 
 | What | Where |
 |---|---|
 | Flag defaults, channel rules, fingerprint canonicalisation, validation warning | `pms-back/internal/engine/features_test.go` |
 | Sinks, levels, JSON file output, context loggers | `pms-back/internal/logging/logging_test.go` |
+| Telemetry: aggregation under concurrency, log capture and levels, buffer drops, quantiles, overview building, VictoriaMetrics/VictoriaLogs wire formats | `pms-back/internal/telemetry/telemetry_test.go` |
 | End to end: channels accepted and rejected, key replay and key reuse (422), operation replay, locked stage | `./scripts/fixtures.sh run -tag channels`, `-tag idempotency`, `-tag operator-controls` |

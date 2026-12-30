@@ -14,6 +14,7 @@ import { Orders } from '@/pages/Orders'
 import { OrderDetail } from '@/pages/OrderDetail'
 import { Approvals } from '@/pages/Approvals'
 import { Settings } from '@/pages/Settings'
+import { Monitoring } from '@/pages/Monitoring'
 
 const qc = new QueryClient({ defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } } })
 
@@ -32,6 +33,7 @@ createRoot(document.getElementById('root')!).render(
               <Route path="orders/:id" element={<OrderDetail />} />
               <Route path="approvals" element={<Approvals />} />
               <Route path="settings" element={<Settings />} />
+              <Route path="monitoring" element={<Monitoring />} />
               <Route path="*" element={<Dashboard />} />
             </Route>
           </Routes>
