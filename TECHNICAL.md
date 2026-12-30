@@ -90,11 +90,11 @@ Schema `pms`. Migrations live in `internal/db/migrations` and are applied at sta
 | `stages` | `version_id, key`, type, name, `config` jsonb, `retry_policy` jsonb, `timeout_ms`, `position`, `sample_response` |
 | `transitions` | from/to stage key, `trigger` (outcome), label, priority |
 | `stage_mappings` | `kind` input/output, name, expression, default_value, ordinal |
-| `connections` | Named DB connections: driver postgres/mysql, DSN (masked on read), `read_only` |
-| `variables` | Global `vars.*` key/value, `is_secret` |
+| `connections` | Named DB connections: driver postgres/mysql, DSN (masked on read; AES-GCM encrypted at rest with `SECRETS_KEY`), `read_only` |
+| `variables` | Global `vars.*` key/value, `is_secret` (secret values encrypted at rest with `SECRETS_KEY`) |
 | `orders` | reference, external_ref, `channel`, `idempotency_key` + `idempotency_fingerprint` (unique per channel), version pin, status, business_status, current/failed stage, `run_seq`, `step_count`, payload, `context` jsonb, metadata, cancel info, error |
 | `stage_executions` | one row per attempt: `trigger_msg_id` (unique, dedupe), `claim_token` (fences the worker that owns a running attempt), run_seq, attempt, status, outcome, input, resolved_request, raw_response, output, error, timing, `is_compensation` |
-| `approval_tasks` | order/stage/execution, title, instructions, approver_roles[], display jsonb, require_comment, due_at, timeout_action, status, decided_by/at, comment |
+| `approval_tasks` | order/stage/execution, title, instructions, approver_roles[], display jsonb, require_comment, due_at, timeout_action, `escalate_at`, `escalate_roles[]`, `escalated_at`, status, decided_by/at, comment |
 | `order_events` | Append-only audit trail: type, stage_key, message, data, actor |
 | `channels` | Order sources: key, name, `enabled`, `allowed_workflows[]` (empty = any). Seeded: `api` (default), `web` |
 | `telemetry_metrics` | Monitoring: one row per (metric, labels, instance, minute): count, sum, max, histogram `buckets[]`. Deleted after the retention |
@@ -102,6 +102,11 @@ Schema `pms`. Migrations live in `internal/db/migrations` and are applied at sta
 | `telemetry_settings` | One row: retention and capture-level overrides from the UI, last cleanup |
 | `idempotency_keys` | `Idempotency-Key` responses of operation endpoints: (scope, key), fingerprint, state, stored status/body, `expires_at` |
 | `login_attempts` | Failed in-app sign-ins per `user|ip|name` and per `ip|…`: failures, window start, `locked_until`. Shared by all API instances; stale rows purged hourly |
+| `outbox` | Transactional outbox: messages and events written in the engine transaction (`kind`, `routing_key`, payload, `available_at`, lease, attempts). Deleted once published |
+| `rate_limits` | Fixed one-minute windows per key for `RATE_LIMIT_INITIATE_PER_MIN` |
+| `audit_log` | Mutating API calls: at, actor, roles, method, route, path, target ids, status, request id, IP (no bodies) |
+| `webhooks` | Outbound webhook endpoints: name, url, events[], signing secret (encrypted at rest), enabled |
+| `webhook_deliveries` | One row per (webhook, event): payload, status pending/delivered/failed, attempts, next attempt, last status/error |
 
 `stages` also has `skippable` and `retryable` (both default `true`). See [docs/OPERATIONS.md](docs/OPERATIONS.md).
 
@@ -388,12 +393,14 @@ Exchange and queue names use the `RABBITMQ_PREFIX` (default `pms`).
 | `pms.work` | durable queue | bound `engine.#`, `x-dead-letter-exchange=pms.dlx` |
 | `pms.dlx` → `pms.dlq` | fanout + queue | poison or exhausted messages |
 | `pms.delay.<ms>` | queues created on demand | `x-message-ttl=<ms>`, dead-letter to `pms.engine` (`engine.delayed`), `x-expires` cleanup |
-| `pms.events` | topic exchange | lifecycle events for integrators: `order.initiated`, `order.completed`, `order.failed`, `order.cancelled`, `order.retried`, `stage.completed`, `stage.failed`, `stage.recovered`, `approval.requested` |
+| `pms.events` | topic exchange | lifecycle events for integrators: `order.initiated`, `order.completed`, `order.failed`, `order.cancelled`, `order.retried`, `order.stalled`, `stage.completed`, `stage.failed`, `stage.recovered`, `approval.requested`, `approval.escalated` (also delivered to [webhooks](docs/PRODUCTION.md#10-webhooks)) |
 
+* **Transactional outbox**: messages and events are inserted into `outbox` inside the engine transaction (`Engine.txOut`), published right after commit and then deleted. Rows a crash or broker outage left behind are republished by a relay on every instance after 10s (at least once). See [docs/PRODUCTION.md](docs/PRODUCTION.md#2-transactional-outbox).
 * Publisher confirms are on and the connection reconnects automatically. Consumers use manual ack with `prefetch = WORKER_CONCURRENCY`.
 * **Business failures** such as a 4xx response or a SOAP fault are recorded and routed. They never go to the DLQ.
 * **Infrastructure failures** inside the handler (for example, the DB is down) are republished with a delay, up to 5 redeliveries, then dead-lettered. The DLQ can be inspected and replayed from Settings → System or through `/admin/dlq`.
-* **Stage retries** use the delay queues with exponential backoff (`backoff_ms × multiplier^(n-1)`, capped at `max_backoff_ms`).
+* **Stage retries** use the delay queues with exponential backoff (`backoff_ms × multiplier^(n-1)`, capped at `max_backoff_ms`), with ±20% jitter.
+* **Sweeper**: one instance applies lost approval timeouts, escalates approvals and flags stalled orders (`order.stalled`). See [docs/PRODUCTION.md](docs/PRODUCTION.md#3-sweeper).
 * **Idempotent consumption**: the unique `trigger_msg_id` stops a redelivered message from executing a stage twice.
 * **Worker crash recovery**: if a worker dies between claim (tx1) and record (tx2), RabbitMQ redelivers the unacked message to another instance, which finds the execution still `RUNNING`:
   * younger than *timeout + 2s + `STALL_GRACE`*: its worker may still be busy, so the message is re-sent for when it must be done;
@@ -438,14 +445,31 @@ Other measures: secret variables are write-only through the API and masked in st
 
 | Variable | Default | Description |
 |---|---|---|
-| `APP_ENV` | development | label; `production` (or `prod`) also turns the API docs off by default |
+| `APP_ENV` | development | label; `production` (or `prod`) also turns the API docs off and `OUTBOUND_BLOCK_PRIVATE` on by default |
 | `API_DOCS_ENABLED` | on; off when `APP_ENV=production` | serve the Swagger UI (`/api/docs`) and the spec (`/api/openapi.yaml`). Off = both 404 and the UI hides its *API docs* link (`/config` → `api_docs`) |
 | `SHUTDOWN_TIMEOUT` | 30s | graceful drain on SIGTERM: HTTP requests and executing stages get this long to finish before the broker and DB pool close. Keep it below the orchestrator's kill grace |
+| `READINESS_DRAIN_DELAY` | 5s | on SIGTERM, report not ready this long before stopping intake |
+| `HTTP_READ_TIMEOUT` / `HTTP_WRITE_TIMEOUT` / `HTTP_IDLE_TIMEOUT` | 60s / 60s / 120s | server timeouts |
+| `HTTP_BODY_LIMIT_MB` / `INITIATE_BODY_LIMIT_KB` | 20 / 1024 | request body limits (413) |
+| `RATE_LIMIT_INITIATE_PER_MIN` | 0 (off) | initiates per minute per caller and channel, shared across instances (429) |
+| `MAX_QUEUE_DEPTH` | 0 (off) | refuse initiates with 503 while the work queue is deeper |
+| `OUTBOUND_BLOCK_PRIVATE` | on in production | refuse outbound calls to private, loopback and link-local addresses (metadata endpoints always) |
+| `OUTBOUND_ALLOW_HOSTS` | *(empty)* | exceptions: host names or CIDRs, comma separated |
+| `OUTBOUND_MAX_PER_HOST` | 32 | concurrent outbound calls per host and instance |
+| `BREAKER_FAILURES` / `BREAKER_COOLDOWN` | 5 / 30s | consecutive failures that open a host's circuit breaker / how long it stays open |
+| `SWEEP_INTERVAL` / `STUCK_AFTER` | 1m / 15m | sweeper period / inactivity after which an active order is flagged stalled |
+| `ORDER_RETENTION` | *(empty = keep)* | delete finished orders older than this (`2160h`) |
+| `AUDIT_RETENTION` | 8760h | delete audit entries older than this |
+| `METRICS_ENABLED` / `METRICS_TOKEN` | true / *(empty)* | Prometheus `/metrics`; bearer token required when set |
 | `STALL_GRACE` | 30s | a running execution whose message is redelivered is taken over (or, if not retryable, failed) once older than its timeout + 2s + this |
 | `APP_MODE` | all | all / api / worker |
 | `HTTP_ADDR` | :8080 | listen address |
 | `DATABASE_URL` | local DSN | Postgres DSN (URL or key=value) |
 | `DB_SCHEMA` | pms | engine schema |
+| `DB_POOL_MAX` | 20 | connections per instance (unless the DSN sets `pool_max_conns`) |
+| `DATABASE_DIRECT_URL` | *(DATABASE_URL)* | direct Postgres DSN for migrations and advisory locks when `DATABASE_URL` points at PgBouncer |
+| `DATABASE_READ_URL` | *(empty)* | read replica for order lists, search, stats and the audit log |
+| `SECRETS_KEY` | *(empty)* | base64 32-byte key: encrypts secret variables, DSNs and webhook secrets at rest (AES-256-GCM) |
 | `AUTO_MIGRATE` / `SEED_DEMO` | true / false | startup migration / install demo workflows, variables and mock_lookup on start. Normally off: seed on demand with `POST /api/v1/admin/seed` (`./scripts/fixtures.sh seed`) |
 | `MOCK_LOOKUP_DSN` | DATABASE_URL + `search_path=mock_lookup` | DSN stored in the seeded `mock_lookup` connection |
 | `MOCK_REST_URL` / `MOCK_SOAP_URL` | localhost:9001 / :9002 | seeded into the `vars.*` of the same name |
@@ -461,7 +485,7 @@ Other measures: secret variables are write-only through the API and masked in st
 | `UI_DIR` | *(empty)* | Built UI directory (`pms-ui/dist`) to serve from the Go server as a single-page app: hashed `/assets/*` cached for a year, other paths fall back to `index.html`, `/api/*` untouched. The root `Dockerfile` sets it to `/srv/ui`. Empty = API only. |
 | `UI_ALLOWED_ROLES` | `workflow_admin` | Roles a token issued to `KEYCLOAK_CLIENT_ID` (the admin UI) needs; others get 403 except on `/me`. Integrating systems use their own client. |
 | `DEFAULT_HTTP_TIMEOUT_MS` | 30000 | per-call timeout when the stage has none |
-| `ALLOW_INTERNAL_SQL` | false | reserved flag (plumbed into executor deps, not enforced yet) |
+| `ALLOW_INTERNAL_SQL` | false | let database stages on a connection to the engine's own database reference the engine schema, change `search_path` or call `set_config` |
 | `LOG_LEVEL` | info | debug/info/warn/error |
 | `LOG_OUTPUT` / `LOG_FORMAT` | stdout / console | sinks `stdout,stderr,file`; console or json for the terminal sinks |
 | `LOG_FILE` / `LOG_FILE_FORMAT` | logs/pms-server.log / json | file sink, rotated by `LOG_FILE_MAX_SIZE_MB` (100), `_MAX_BACKUPS` (5), `_MAX_AGE_DAYS` (14), `_COMPRESS` |
@@ -519,7 +543,8 @@ New template filters go in `mapping/template.go`. New rule operators go in `rule
 ## 16. Operations, scaling & limits
 
 * **Scaling**: run N `worker` replicas plus M `api` replicas against the same Postgres and RabbitMQ. Order-level row locks (`SELECT … FOR UPDATE`) serialise concurrent messages for the same order. What makes several instances safe (migration lock, shared sign-in throttle, crash takeover, drain) is listed in [docs/OPERATIONS.md](docs/OPERATIONS.md#6-running-several-instances).
-* **Health**: `GET /api/v1/health` (DB ping); RabbitMQ management UI; `/admin/broker` for queue depths; the **Monitoring** page (`/api/v1/monitoring/*`, see [docs/OPERATIONS.md](docs/OPERATIONS.md#5-monitoring)).
-* **Telemetry storage** is bounded: everything older than the retention (default 48h) is deleted every 10 minutes, captured logs are also capped by row count. Engine data (`orders`, `stage_executions`, `order_events`) is *not* pruned by it.
+* **Production hardening** (outbox, sweeper, probes, backpressure, outbound guard, encryption, metrics, audit, webhooks, bulk, retention): [docs/PRODUCTION.md](docs/PRODUCTION.md).
+* **Health**: `GET /api/v1/health/live` and `/health/ready` (probes), `GET /api/v1/health` (DB ping), `GET /metrics` (Prometheus); RabbitMQ management UI; `/admin/broker` for queue depths; the **Monitoring** page (`/api/v1/monitoring/*`, see [docs/OPERATIONS.md](docs/OPERATIONS.md#5-monitoring)).
+* **Telemetry storage** is bounded: everything older than the retention (default 48h) is deleted every 10 minutes, captured logs are also capped by row count. Engine data (`orders`, `stage_executions`, `order_events`) is *not* pruned by it; `ORDER_RETENTION` does that.
 * **Data growth**: `stage_executions.raw_response` can be large. Archive or partition it by `created_at` in production.
-* **Known limits**: no parallel branches (fan-out/join) yet; a stage executes one call; global variables are not versioned; the memory broker isn't durable.
+* **Known limits**: no parallel branches (fan-out/join) yet (design: [docs/design/PARALLEL_BRANCHES.md](docs/design/PARALLEL_BRANCHES.md)); a stage executes one call; global variables are not versioned; the memory broker isn't durable.

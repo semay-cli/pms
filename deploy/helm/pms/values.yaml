@@ -1,0 +1,97 @@
+# Image built from the repository root Dockerfile (API + UI in one binary).
+image:
+  repository: ghcr.io/your-org/pms
+  tag: ""            # defaults to .Chart.AppVersion
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Non-secret settings (become env vars). See .env.example for every option.
+env:
+  APP_ENV: production
+  LOG_FORMAT: json
+  LOG_OUTPUT: stdout
+  BROKER: rabbitmq
+  DB_SCHEMA: pms
+  AUTO_MIGRATE: "true"          # runs once under an advisory lock, safe with many replicas
+  KEYCLOAK_ENABLED: "true"
+  UI_LOGIN: form
+  AUTH_COOKIE_SECURE: "true"
+  SHUTDOWN_TIMEOUT: 30s
+  READINESS_DRAIN_DELAY: 5s
+  STUCK_AFTER: 15m
+  OUTBOUND_BLOCK_PRIVATE: "true"
+  # OUTBOUND_ALLOW_HOSTS: "erp.internal,10.20.0.0/16"
+  RATE_LIMIT_INITIATE_PER_MIN: "600"
+  MAX_QUEUE_DEPTH: "50000"
+  DB_POOL_MAX: "20"
+  ORDER_RETENTION: 2160h        # 90 days; "" = keep forever
+  METRICS_ENABLED: "true"
+
+# Secret settings. Either reference an existing Secret (recommended: created
+# by your secret manager) or let the chart create one from secretEnv.
+existingSecret: ""
+secretEnv: {}
+#  DATABASE_URL: postgres://pms:...@pgbouncer:6432/pms?sslmode=require&default_query_exec_mode=simple_protocol
+#  DATABASE_DIRECT_URL: postgres://pms:...@postgres:5432/pms?sslmode=require
+#  RABBITMQ_URL: amqps://pms:...@rabbitmq:5671/
+#  KEYCLOAK_URL: https://sso.example.com
+#  KEYCLOAK_CLIENT_SECRET: ...
+#  SECRETS_KEY: <openssl rand -base64 32>
+#  METRICS_TOKEN: ...
+
+api:
+  replicas: 2
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { memory: 512Mi }
+  autoscaling:
+    enabled: true
+    minReplicas: 2
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+  keda: { enabled: false }
+  pdb: { minAvailable: 1 }
+
+worker:
+  replicas: 2
+  concurrency: 16                # WORKER_CONCURRENCY per pod
+  autoscaling: { enabled: false }  # workers scale on queue depth (keda) rather than CPU
+  resources:
+    requests: { cpu: 250m, memory: 256Mi }
+    limits: { memory: 512Mi }
+  # Scale workers on RabbitMQ queue depth (needs KEDA installed).
+  keda:
+    enabled: false
+    minReplicas: 2
+    maxReplicas: 20
+    queueLength: "200"           # target messages per replica
+    # host is read from this key of the Secret (an amqp URL with credentials)
+    hostFromSecretKey: RABBITMQ_URL
+  pdb: { minAvailable: 1 }
+
+# Longer than SHUTDOWN_TIMEOUT + READINESS_DRAIN_DELAY.
+terminationGracePeriodSeconds: 45
+
+service:
+  type: ClusterIP
+  port: 80
+
+ingress:
+  enabled: false
+  className: nginx
+  host: pms.example.com
+  tls: true
+  annotations: {}
+
+serviceMonitor:
+  enabled: false                 # Prometheus Operator
+  interval: 30s
+  tokenSecretKey: ""             # e.g. METRICS_TOKEN when the endpoint is protected
+
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+securityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities: { drop: [ALL] }

@@ -82,6 +82,10 @@ type ApprovalConfig struct {
 	TimeoutSeconds int          `json:"timeout_seconds"`
 	// reject | approve | fail | timeout (follows the "timeout" transition)
 	TimeoutAction string `json:"timeout_action"`
+	// Escalation: after EscalateAfterSeconds still pending, the task is also
+	// offered to EscalateRoles (e.g. a manager role). 0 = never.
+	EscalateAfterSeconds int      `json:"escalate_after_seconds,omitempty"`
+	EscalateRoles        []string `json:"escalate_roles,omitempty"`
 }
 
 type ApprovalExecutor struct{}
@@ -116,6 +120,10 @@ func (e *ApprovalExecutor) Execute(_ context.Context, req *Request) *Result {
 	}
 	if cfg.TimeoutSeconds > 0 {
 		spec.Timeout = time.Duration(cfg.TimeoutSeconds) * time.Second
+	}
+	if cfg.EscalateAfterSeconds > 0 && len(cfg.EscalateRoles) > 0 {
+		spec.EscalateAfter = time.Duration(cfg.EscalateAfterSeconds) * time.Second
+		spec.EscalateRoles = cfg.EscalateRoles
 	}
 	res := &Result{Status: StatusWaitingApproval, Request: spec, Approval: spec, Missing: r.Missing}
 	if req.MockResponse != nil {

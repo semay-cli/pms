@@ -6,6 +6,7 @@ package store
 
 import (
 	"context"
+	"crypto/cipher"
 	"encoding/json"
 	"errors"
 
@@ -28,6 +29,28 @@ type Querier interface {
 
 type Store struct {
 	Pool *pgxpool.Pool
+	// Read is an optional replica pool for list/search/stats queries
+	// (DATABASE_READ_URL). nil = Pool.
+	Read *pgxpool.Pool
+	aead cipher.AEAD // SECRETS_KEY; nil = secrets stored in plain text
+	// Locks is a direct (non-pooled-proxy) pool for session advisory locks
+	// (DATABASE_DIRECT_URL). nil = Pool.
+	Locks *pgxpool.Pool
+}
+
+func (s *Store) lockPool() *pgxpool.Pool {
+	if s.Locks != nil {
+		return s.Locks
+	}
+	return s.Pool
+}
+
+// reader returns the pool for read-only listing queries.
+func (s *Store) reader() *pgxpool.Pool {
+	if s.Read != nil {
+		return s.Read
+	}
+	return s.Pool
 }
 
 func New(pool *pgxpool.Pool) *Store { return &Store{Pool: pool} }

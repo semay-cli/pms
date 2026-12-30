@@ -97,8 +97,11 @@ type OrderFilter struct {
 	WorkflowKey string
 	Channel     string
 	Search      string
-	Limit       int
-	Offset      int
+	FailedStage string
+	// Stalled: active orders unchanged for longer than this.
+	Stalled time.Duration
+	Limit   int
+	Offset  int
 }
 
 func (s *Store) ListOrders(ctx context.Context, f OrderFilter) ([]domain.Order, int, error) {
@@ -117,6 +120,12 @@ func (s *Store) ListOrders(ctx context.Context, f OrderFilter) ([]domain.Order, 
 	if f.Channel != "" {
 		add("channel=$%d", f.Channel)
 	}
+	if f.FailedStage != "" {
+		add("failed_stage_key=$%d", f.FailedStage)
+	}
+	if f.Stalled > 0 {
+		add("status IN ('PENDING','RUNNING') AND updated_at < now() - make_interval(secs => $%d)", f.Stalled.Seconds())
+	}
 	if f.Search != "" {
 		add("(reference ILIKE '%%'||$%[1]d||'%%' OR external_ref ILIKE '%%'||$%[1]d||'%%' OR id::text=$%[1]d)", f.Search)
 	}
@@ -125,14 +134,14 @@ func (s *Store) ListOrders(ctx context.Context, f OrderFilter) ([]domain.Order, 
 		w = " WHERE " + strings.Join(where, " AND ")
 	}
 	var total int
-	if err := s.Pool.QueryRow(ctx, `SELECT count(*) FROM orders`+w, args...).Scan(&total); err != nil {
+	if err := s.reader().QueryRow(ctx, `SELECT count(*) FROM orders`+w, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	if f.Limit <= 0 || f.Limit > 500 {
 		f.Limit = 50
 	}
 	args = append(args, f.Limit, f.Offset)
-	rows, err := s.Pool.Query(ctx, `SELECT `+orderCols+` FROM orders`+w+fmt.Sprintf(` ORDER BY created_at DESC LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
+	rows, err := s.reader().Query(ctx, `SELECT `+orderCols+` FROM orders`+w+fmt.Sprintf(` ORDER BY created_at DESC LIMIT $%d OFFSET $%d`, len(args)-1, len(args)), args...)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -158,7 +167,7 @@ type Stats struct {
 
 func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 	st := &Stats{ByStatus: map[string]int{}, ByChannel: map[string]int{}}
-	rows, err := s.Pool.Query(ctx, `SELECT status, count(*) FROM orders GROUP BY status`)
+	rows, err := s.reader().Query(ctx, `SELECT status, count(*) FROM orders GROUP BY status`)
 	if err != nil {
 		return nil, err
 	}
@@ -172,7 +181,7 @@ func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 		st.ByStatus[k] = n
 	}
 	rows.Close()
-	if rows, err := s.Pool.Query(ctx, `SELECT channel, count(*) FROM orders GROUP BY channel`); err == nil {
+	if rows, err := s.reader().Query(ctx, `SELECT channel, count(*) FROM orders GROUP BY channel`); err == nil {
 		for rows.Next() {
 			var k string
 			var n int
@@ -182,9 +191,9 @@ func (s *Store) Stats(ctx context.Context) (*Stats, error) {
 		}
 		rows.Close()
 	}
-	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM approval_tasks WHERE status='pending'`).Scan(&st.PendingApprovals)
-	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM workflows`).Scan(&st.Workflows)
-	_ = s.Pool.QueryRow(ctx, `SELECT count(*) FROM orders WHERE created_at > now()-interval '24 hours'`).Scan(&st.Last24h)
+	_ = s.reader().QueryRow(ctx, `SELECT count(*) FROM approval_tasks WHERE status='pending'`).Scan(&st.PendingApprovals)
+	_ = s.reader().QueryRow(ctx, `SELECT count(*) FROM workflows`).Scan(&st.Workflows)
+	_ = s.reader().QueryRow(ctx, `SELECT count(*) FROM orders WHERE created_at > now()-interval '24 hours'`).Scan(&st.Last24h)
 	return st, nil
 }
 
@@ -350,4 +359,21 @@ func (s *Store) ListEvents(ctx context.Context, orderID string) ([]domain.OrderE
 		out = append(out, e)
 	}
 	return out, rows.Err()
+}
+
+// OrderIDs returns up to max ids matching f, newest first. Bulk actions read
+// the primary, not the replica, so they see the current state.
+func (s *Store) OrderIDs(ctx context.Context, f OrderFilter, max int) ([]string, error) {
+	f.Limit, f.Offset = max, 0
+	primary := *s
+	primary.Read = nil
+	orders, _, err := primary.ListOrders(ctx, f)
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, len(orders))
+	for i, o := range orders {
+		ids[i] = o.ID
+	}
+	return ids, nil
 }

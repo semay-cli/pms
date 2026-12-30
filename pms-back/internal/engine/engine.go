@@ -13,6 +13,7 @@ import (
 	"context"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -59,6 +60,9 @@ type Engine struct {
 	ChannelRequired bool
 	// Telemetry records stage, message and lifecycle metrics (nil = off).
 	Telemetry *telemetry.Recorder
+	// Webhooks queues signed deliveries for lifecycle events, in the same
+	// transaction as the event (nil = no webhooks).
+	Webhooks WebhookQueue
 	// StallGrace is added to a stage's timeout before a running execution
 	// whose message is redelivered is presumed abandoned (default 30s).
 	StallGrace time.Duration
@@ -88,41 +92,89 @@ func msgFields(m *domain.EngineMessage) []zap.Field {
 	return f
 }
 
-// outbox collects broker messages/events to publish after a commit.
+// WebhookQueue stores webhook deliveries for an event inside tx.
+type WebhookQueue interface {
+	Enqueue(ctx context.Context, tx pgx.Tx, event string, eventID int64, payload any) error
+}
+
+// outbox collects broker messages/events. txOut persists them in the same
+// transaction as the state change (table outbox); flush publishes them after
+// the commit and deletes the rows. Rows flush could not publish are sent by
+// the outbox relay (outbox.go), so a committed state change never loses its
+// message.
 type outbox struct {
-	msgs   []outMsg
-	events []outEvent
+	msgs      []outMsg
+	events    []outEvent
+	ids       []int64 // persisted rows, deleted once published
+	committed bool
 }
 type outMsg struct {
 	msg   *domain.EngineMessage
 	delay time.Duration
+	id    int64
 }
 type outEvent struct {
 	key     string
 	payload any
+	id      int64
 }
 
 func (o *outbox) send(m *domain.EngineMessage, d time.Duration) {
-	o.msgs = append(o.msgs, outMsg{m, d})
+	o.msgs = append(o.msgs, outMsg{msg: m, delay: d})
 }
-func (o *outbox) event(key string, payload any) { o.events = append(o.events, outEvent{key, payload}) }
+func (o *outbox) event(key string, payload any) {
+	o.events = append(o.events, outEvent{key: key, payload: payload})
+}
 
-func (e *Engine) flush(ctx context.Context, ob *outbox) {
-	log := e.logger(ctx)
-	for _, m := range ob.msgs {
-		var err error
-		for i := range 3 {
-			if err = e.Broker.Publish(ctx, m.msg, m.delay); err == nil {
-				break
+// txOut runs fn in a transaction and, before committing, writes ob's
+// messages and events to the outbox table (invariant 2: state before messages).
+func (e *Engine) txOut(ctx context.Context, ob *outbox, fn func(tx pgx.Tx) error) error {
+	ob.ids, ob.committed = nil, false
+	err := e.Store.Tx(ctx, func(tx pgx.Tx) error {
+		if err := fn(tx); err != nil {
+			return err
+		}
+		now := time.Now()
+		for i := range ob.msgs {
+			m := &ob.msgs[i]
+			id, err := e.Store.InsertOutbox(ctx, tx, "message", "", m.msg, now.Add(m.delay))
+			if err != nil {
+				return fmt.Errorf("outbox: %w", err)
 			}
-			time.Sleep(time.Duration(i+1) * 300 * time.Millisecond)
+			m.id = id
+			ob.ids = append(ob.ids, id)
 		}
-		if err != nil {
-			log.Error("publish failed; order may be stalled (use Resume/Retry)", append(msgFields(m.msg), zap.Error(err))...)
-			_ = e.Store.AddEvent(ctx, nil, m.msg.OrderID, "broker.publish_failed", m.msg.StageKey, err.Error(), "system", nil)
+		for i := range ob.events {
+			ev := &ob.events[i]
+			id, err := e.Store.InsertOutbox(ctx, tx, "event", ev.key, ev.payload, now)
+			if err != nil {
+				return fmt.Errorf("outbox: %w", err)
+			}
+			ev.id = id
+			ob.ids = append(ob.ids, id)
 		}
+		return e.afterOutbox(ctx, tx, ob)
+	})
+	if err == nil {
+		ob.committed = true
 	}
+	return err
+}
+
+// flush publishes a committed outbox (fast path) and deletes what was sent.
+// Anything it cannot publish stays in the table for the relay.
+func (e *Engine) flush(ctx context.Context, ob *outbox) {
+	if !ob.committed {
+		return // rolled back: nothing was persisted, nothing may be sent
+	}
+	log := e.logger(ctx)
+	sent := make([]int64, 0, len(ob.ids))
 	for _, m := range ob.msgs {
+		if err := e.Broker.Publish(ctx, m.msg, m.delay); err != nil {
+			log.Warn("publish failed; the outbox relay will retry it", append(msgFields(m.msg), zap.Error(err))...)
+			continue
+		}
+		sent = append(sent, m.id)
 		log.Debug("message queued", append(msgFields(m.msg), zap.Duration("delay_ms", m.delay))...)
 	}
 	for _, ev := range ob.events {
@@ -132,8 +184,13 @@ func (e *Engine) flush(ctx context.Context, ob *outbox) {
 				"channel", fmt.Sprint(orBlank(p["channel"])))
 		}
 		if err := e.Broker.PublishEvent(ctx, ev.key, ev.payload); err != nil {
-			log.Debug("event publish failed", zap.String("event", ev.key), zap.Error(err))
+			log.Debug("event publish failed; the outbox relay will retry it", zap.String("event", ev.key), zap.Error(err))
+			continue
 		}
+		sent = append(sent, ev.id)
+	}
+	if err := e.Store.DeleteOutbox(context.WithoutCancel(ctx), sent); err != nil {
+		log.Warn("outbox cleanup failed; rows will be re-sent (consumers dedupe)", zap.Error(err))
 	}
 }
 
@@ -211,6 +268,8 @@ type InitiateRequest struct {
 	Channel string `json:"channel,omitempty"`
 	// AllowDraft lets admins run a draft version (test runs from the builder).
 	AllowDraft bool `json:"allow_draft,omitempty"`
+	// TraceParent is the caller's W3C traceparent header (API fills it).
+	TraceParent string `json:"-"`
 }
 
 // Initiate creates an order and queues its start stage. The second return
@@ -286,6 +345,13 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 	if o.Metadata == nil {
 		o.Metadata = map[string]any{}
 	}
+	if _, ok := o.Metadata["trace_id"]; !ok {
+		tid := executor.ParseTraceParent(req.TraceParent)
+		if tid == "" {
+			tid = executor.NewTraceID()
+		}
+		o.Metadata["trace_id"] = tid
+	}
 	if req.ExternalRef != "" {
 		o.ExternalRef = &req.ExternalRef
 	}
@@ -294,7 +360,7 @@ func (e *Engine) Initiate(ctx context.Context, req InitiateRequest, actor string
 		o.IdempotencyFingerprint = &fingerprint
 	}
 	ob := &outbox{}
-	err = e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err = e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		o.Context = map[string]any{"order": payloadTree, "steps": map[string]any{}}
 		if err := e.Store.InsertOrder(ctx, tx, o); err != nil {
 			return err
@@ -354,6 +420,9 @@ func metaOf(o *domain.Order) map[string]any {
 	if o.ExternalRef != nil {
 		m["external_ref"] = *o.ExternalRef
 	}
+	if tid, ok := o.Metadata["trace_id"].(string); ok {
+		m["trace_id"] = tid
+	}
 	return m
 }
 
@@ -406,18 +475,25 @@ func (e *Engine) HandleMessage(ctx context.Context, msg *domain.EngineMessage) e
 // runtimeContext returns the context used for template resolution: the
 // persisted context plus live global variables.
 func (e *Engine) runtimeContext(ctx context.Context, o *domain.Order) map[string]any {
+	c, _ := e.runtimeContextR(ctx, o)
+	return c
+}
+
+// runtimeContextR also returns the redactor for this run's secret values.
+func (e *Engine) runtimeContextR(ctx context.Context, o *domain.Order) (map[string]any, *redactor) {
 	c := make(map[string]any, len(o.Context)+2)
 	for k, v := range o.Context {
 		c[k] = v
 	}
-	if vars, err := e.Store.VariablesMap(ctx); err == nil {
+	vars, red := e.varsAndRedactor(ctx)
+	if vars != nil {
 		c["vars"] = vars
 	}
 	c["meta"] = metaOf(o)
 	if _, ok := c["steps"].(map[string]any); !ok {
 		c["steps"] = map[string]any{}
 	}
-	return c
+	return c, red
 }
 
 func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) error {
@@ -451,7 +527,7 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 	exec.ClaimToken = uuid.NewString()
 	ob := &outbox{}
 	duplicate, reclaimed := false, false
-	err = e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err = e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		lo, err := e.Store.GetOrder(ctx, tx, o.ID, true)
 		if err != nil {
 			return err
@@ -511,7 +587,7 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 	}
 	e.flush(ctx, ob)
 	log := e.logger(ctx).With(zap.String("reference", o.Reference), zap.String("workflow_key", o.WorkflowKey),
-		zap.String("stage_type", stage.Type), zap.String("channel", o.Channel))
+		zap.String("stage_type", stage.Type), zap.String("channel", o.Channel), zap.Any("trace_id", o.Metadata["trace_id"]))
 	if duplicate {
 		log.Debug("duplicate or stale delivery ignored")
 		return nil
@@ -522,9 +598,12 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 		log.Warn("stage taken over: its previous worker stopped while executing; running it again", zap.String("execution_id", exec.ID))
 	}
 	log.Info("stage started", zap.String("execution_id", exec.ID))
-	rctx := e.runtimeContext(ctx, o)
+	rctx, red := e.runtimeContextR(ctx, o)
 	started := time.Now()
-	res, inputs := e.Runner.Run(ctx, stage, rctx, false, nil)
+	tid, _ := o.Metadata["trace_id"].(string)
+	res, inputs := e.Runner.Run(executor.WithTrace(ctx, tid), stage, rctx, false, nil)
+	red.result(res) // secrets never reach stored executions or steps.*
+	inputs = red.mapValue(inputs)
 	e.Telemetry.Observe(telemetry.MetricStage, float64(time.Since(started).Microseconds())/1000,
 		"workflow", o.WorkflowKey, "stage", stage.Key, "type", stage.Type, "result", res.Status)
 	resFields := []zap.Field{zap.String("execution_id", exec.ID), zap.String("result", res.Status), zap.String("outcome", res.Outcome),
@@ -543,7 +622,7 @@ func (e *Engine) executeStage(ctx context.Context, msg *domain.EngineMessage) er
 
 	// ---- tx2: record the result and route
 	ob = &outbox{}
-	err = e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err = e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		lo, err := e.Store.GetOrder(ctx, tx, o.ID, true)
 		if err != nil {
 			return err
@@ -690,6 +769,10 @@ func (e *Engine) applyResult(ctx context.Context, tx pgx.Tx, o *domain.Order, v 
 			due := time.Now().Add(spec.Timeout)
 			task.DueAt = &due
 		}
+		if spec.EscalateAfter > 0 {
+			at := time.Now().Add(spec.EscalateAfter)
+			task.EscalateAt, task.EscalateRoles = &at, spec.EscalateRoles
+		}
 		if err := e.Store.InsertTask(ctx, tx, task); err != nil {
 			return err
 		}
@@ -738,7 +821,7 @@ func (e *Engine) applyResult(ctx context.Context, tx pgx.Tx, o *domain.Order, v 
 				"Stage is configured as not retryable; retry policy ignored", "system", nil)
 		}
 		if wantsRetry {
-			delay := policy.Delay(exec.Attempt)
+			delay := jitter(policy.Delay(exec.Attempt))
 			m := newMsg(domain.MsgExecuteStage, o.ID, stage.Key, o.RunSeq, exec.Attempt+1)
 			m.Compensation = msg.Compensation
 			ob.send(m, delay)
@@ -835,7 +918,7 @@ func (e *Engine) route(ctx context.Context, tx pgx.Tx, o *domain.Order, v *domai
 
 func (e *Engine) failOrder(ctx context.Context, orderID string, runSeq int, stageKey, msg string) error {
 	ob := &outbox{}
-	err := e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err := e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		o, err := e.Store.GetOrder(ctx, tx, orderID, true)
 		if err != nil {
 			return err
@@ -912,7 +995,7 @@ func (e *Engine) completeWaiting(ctx context.Context, tx pgx.Tx, o *domain.Order
 
 func (e *Engine) resumeDelayed(ctx context.Context, msg *domain.EngineMessage) error {
 	ob := &outbox{}
-	err := e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err := e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		o, err := e.Store.GetOrder(ctx, tx, msg.OrderID, true)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -952,4 +1035,33 @@ func orBlank(v any) any {
 		return ""
 	}
 	return v
+}
+
+// varsAndRedactor loads global variables and a redactor for the secret ones.
+func (e *Engine) varsAndRedactor(ctx context.Context) (map[string]any, *redactor) {
+	list, err := e.Store.ListVariables(ctx)
+	if err != nil {
+		return nil, nil
+	}
+	m := make(map[string]any, len(list))
+	var secrets []string
+	for _, v := range list {
+		m[v.Key] = v.Value
+		if v.IsSecret {
+			secrets = append(secrets, v.Value)
+		}
+	}
+	return m, newRedactor(secrets)
+}
+
+// jitter spreads retries over ±20% of the backoff so orders that failed
+// together (a partner outage) do not all retry in the same instant.
+func jitter(d time.Duration) time.Duration {
+	if d <= 0 {
+		return d
+	}
+	var b [8]byte
+	_, _ = rand.Read(b[:])
+	f := float64(binary.BigEndian.Uint64(b[:])>>11) / float64(1<<53) // [0,1)
+	return time.Duration(float64(d) * (0.8 + 0.4*f))
 }

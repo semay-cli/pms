@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"regexp"
 	"strconv"
 	"strings"
@@ -107,6 +108,9 @@ func (e *DatabaseExecutor) Execute(ctx context.Context, req *Request) *Result {
 		return failed(err, false)
 	}
 	r := mapping.NewResolver(req.Ctx)
+	if err := e.guardInternal(conn, cfg.SQL); err != nil {
+		return failed(err, false)
+	}
 	query, args := BuildSQL(r, conn.Driver, cfg.SQL, cfg.Params)
 	mode := strings.ToLower(cfg.Mode)
 	if mode == "" {
@@ -311,4 +315,39 @@ func TestConnection(ctx context.Context, c *domain.Connection) error {
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	return db.PingContext(ctx)
+}
+
+// guardInternal enforces ALLOW_INTERNAL_SQL=false: a database stage whose
+// connection points at the engine's own database may not reach the engine
+// schema (by name in the SQL, through its search_path, or by changing the
+// search_path). Mock and lookup schemas in the same database stay usable.
+// A database role with grants only on its own schema is the stronger fix.
+func (e *DatabaseExecutor) guardInternal(c *domain.Connection, sql string) error {
+	g := e.deps.EngineDB
+	if e.deps.AllowInternal || g == nil || c.Driver == "mysql" {
+		return nil
+	}
+	cc, err := pgx.ParseConfig(c.DSN)
+	if err != nil {
+		return nil // the connection fails later with its own error
+	}
+	if !strings.EqualFold(cc.Host, g.Host) || cc.Port != g.Port || cc.Database != g.Database {
+		return nil
+	}
+	refusal := fmt.Errorf("connection %q points at the engine's own database; access to schema %q is refused (ALLOW_INTERNAL_SQL=false)", c.Name, g.Schema)
+	for _, p := range strings.Split(cc.RuntimeParams["search_path"], ",") {
+		if strings.EqualFold(strings.Trim(strings.TrimSpace(p), `"`), g.Schema) {
+			return refusal
+		}
+	}
+	if internalSchemaRef(g.Schema).MatchString(sql) || searchPathRe.MatchString(sql) {
+		return refusal
+	}
+	return nil
+}
+
+var searchPathRe = regexp.MustCompile(`(?i)\bsearch_path\b|\bset_config\s*\(`)
+
+func internalSchemaRef(schema string) *regexp.Regexp {
+	return regexp.MustCompile(`(?i)(^|[^a-z0-9_])"?` + regexp.QuoteMeta(schema) + `"?\s*\.`)
 }

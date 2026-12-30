@@ -68,6 +68,8 @@ tags:
   - name: Monitoring
     description: Telemetry collected by the server itself (Monitoring page). workflow_admin only.
   - name: System
+  - name: Operations
+    description: Bulk order actions, audit log and webhooks (see docs/PRODUCTION.md)
 
 paths:
   /health:
@@ -76,6 +78,30 @@ paths:
       security: []
       summary: Liveness / DB health
       responses: { '200': { description: OK }, '503': { description: Database unreachable } }
+  /health/live:
+    get:
+      tags: [System]
+      security: []
+      summary: Liveness probe (the process answers)
+      responses: { '200': { description: OK } }
+  /health/ready:
+    get:
+      tags: [System]
+      security: []
+      summary: Readiness probe
+      description: |
+        200 while the database answers, the broker is connected and the instance is not draining (503 otherwise; draining
+        starts on SIGTERM). Also reports the outbox backlog and open circuit breakers.
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadyStatus' }
+              example: { status: ok, database: true, broker: true, outbox: { pending: 0 }, time: '2026-12-30T10:03:26Z' }
+        '503':
+          description: Not ready
+          content: { application/json: { schema: { $ref: '#/components/schemas/ReadyStatus' } } }
   /config:
     get:
       tags: [System]
@@ -180,6 +206,10 @@ paths:
           name: X-Channel
           description: Channel key, used when the body has no `channel` field.
           schema: { type: string, example: mobile }
+        - in: header
+          name: traceparent
+          description: W3C trace context. Its trace id becomes the order's `trace_id` (generated when absent) and is forwarded on every outbound call.
+          schema: { type: string, example: 00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01 }
         - $ref: '#/components/parameters/RequestId'
       requestBody:
         required: true
@@ -247,6 +277,15 @@ paths:
                 disabled_channel: { value: { error: 'unprocessable: channel "legacy_pos" is disabled', status: 422 } }
                 workflow_not_allowed: { value: { error: 'unprocessable: channel "batch" may not initiate workflow "order_fulfillment" (allowed: inventory_restock)', status: 422 } }
                 key_reused: { value: { error: 'unprocessable: idempotency_key "ERP-778812-create" was already used for a different request (order ORD-20261221-8WA6TL); use a new key', status: 422 } }
+        '413': { description: 'Body larger than `INITIATE_BODY_LIMIT_KB`', content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } } }
+        '429':
+          description: '`RATE_LIMIT_INITIATE_PER_MIN` exceeded for this caller and channel. Repeat after `Retry-After` seconds with the same idempotency key.'
+          headers: { Retry-After: { $ref: '#/components/headers/Retry-After' } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
+        '503':
+          description: 'Overloaded: the work queue is deeper than `MAX_QUEUE_DEPTH`, or the instance is shutting down. Repeat after `Retry-After`.'
+          headers: { Retry-After: { $ref: '#/components/headers/Retry-After' } }
+          content: { application/json: { schema: { $ref: '#/components/schemas/Error' } } }
   /orders:
     get:
       tags: [Orders]
@@ -256,6 +295,8 @@ paths:
         - { in: query, name: workflow, schema: { type: string }, description: workflow key }
         - { in: query, name: channel, schema: { type: string }, description: channel key }
         - { in: query, name: q, schema: { type: string }, description: reference / external ref / id }
+        - { in: query, name: failed_stage, schema: { type: string }, description: 'only FAILED orders that failed at this stage key' }
+        - { in: query, name: stalled_minutes, schema: { type: integer }, description: 'only active (RUNNING/WAITING) orders not updated for this many minutes' }
         - { in: query, name: limit, schema: { type: integer, default: 50 } }
         - { in: query, name: offset, schema: { type: integer, default: 0 } }
       responses:
@@ -268,6 +309,26 @@ paths:
                 properties:
                   items: { type: array, items: { $ref: '#/components/schemas/Order' } }
                   total: { type: integer }
+  /orders/bulk:
+    post:
+      tags: [Operations]
+      summary: Apply retry, resume, skip or cancel to many orders
+      description: |
+        Orders are chosen by `order_ids` or by `filter` (at most `max`, default 100, cap 500). Each order goes through the
+        same engine operation as the single-order endpoint, so stage flags and `run_seq` fencing apply; orders that can't
+        take the action are reported in `results` and left unchanged. `dry_run` only counts the matches. Role: `operator`.
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/BulkRequest' }
+            example: { action: retry, filter: { status: FAILED, failed_stage_key: charge_card }, reason: 'PSP outage resolved', dry_run: true }
+      responses:
+        '200':
+          description: Done (per-order results)
+          content: { application/json: { schema: { $ref: '#/components/schemas/BulkResult' } } }
+        '400': { $ref: '#/components/responses/Error' }
   /orders/{orderId}:
     get:
       tags: [Orders]
@@ -428,10 +489,19 @@ paths:
       responses: { '201': { description: Created } }
   /workflows/import:
     post:
-      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
       tags: [Workflows]
-      summary: Import an exported definition as a new draft
-      responses: { '201': { description: Created } }
+      summary: Import an exported definition as a new draft (or preview it)
+      description: |
+        With `dry_run=true` nothing is written: the answer compares the document with the version published in this
+        environment and lists the variables and connections it references that are not defined here.
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+        - { in: query, name: dry_run, schema: { type: boolean }, description: preview only }
+      responses:
+        '201': { description: Created }
+        '200':
+          description: Dry-run plan
+          content: { application/json: { schema: { $ref: '#/components/schemas/ImportPlan' } } }
   /workflows/{id}:
     parameters: [{ in: path, name: id, required: true, schema: { type: string }, description: id or key }]
     get: { tags: [Workflows], responses: { '200': { description: OK } } }
@@ -728,6 +798,76 @@ paths:
             application/json:
               schema: { type: object, properties: { status: { type: string }, workflows: { type: array, items: { type: string } } } }
 
+  /admin/audit:
+    get:
+      tags: [Operations]
+      summary: Audit log of mutating API calls (newest first)
+      parameters:
+        - { in: query, name: actor, schema: { type: string } }
+        - { in: query, name: q, schema: { type: string }, description: route, path or target id contains }
+        - { in: query, name: before, schema: { type: integer }, description: 'entries with id below this (paging)' }
+        - { in: query, name: limit, schema: { type: integer, default: 100, maximum: 500 } }
+      responses:
+        '200':
+          description: OK
+          content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/AuditEntry' } } } }
+  /admin/webhooks:
+    get:
+      tags: [Operations]
+      summary: List webhooks (secrets are never returned)
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/Webhook' } } } } }
+    post:
+      tags: [Operations]
+      summary: Create a webhook
+      description: '`secret` (at least 16 characters) is required. Production requires https.'
+      parameters: [{ $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/WebhookInput' } } }
+      responses:
+        '200': { description: Saved, content: { application/json: { schema: { $ref: '#/components/schemas/Webhook' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+  /admin/webhooks/{id}:
+    put:
+      tags: [Operations]
+      summary: Update a webhook (omit `secret` to keep the current one)
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: '#/components/schemas/WebhookInput' } } }
+      responses:
+        '200': { description: Saved, content: { application/json: { schema: { $ref: '#/components/schemas/Webhook' } } } }
+        '400': { $ref: '#/components/responses/Error' }
+    delete:
+      tags: [Operations]
+      summary: Delete a webhook and its deliveries
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      responses: { '204': { description: Deleted } }
+  /admin/webhooks/{id}/deliveries:
+    get:
+      tags: [Operations]
+      summary: Recent deliveries of a webhook
+      parameters:
+        - { in: path, name: id, required: true, schema: { type: string } }
+        - { in: query, name: status, schema: { type: string, enum: [pending, delivered, failed] } }
+      responses:
+        '200': { description: OK, content: { application/json: { schema: { type: array, items: { $ref: '#/components/schemas/WebhookDelivery' } } } } }
+  /admin/webhooks/{id}/test:
+    post:
+      tags: [Operations]
+      summary: Send a signed `ping` event now and report the answer
+      parameters: [{ in: path, name: id, required: true, schema: { type: string } }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      responses:
+        '200':
+          description: Result
+          content: { application/json: { schema: { type: object, properties: { ok: { type: boolean }, status_code: { type: integer }, took_ms: { type: integer }, error: { type: string } } } } }
+  /admin/webhook-deliveries/{deliveryId}/redeliver:
+    post:
+      tags: [Operations]
+      summary: Queue a delivered or failed delivery again
+      parameters: [{ in: path, name: deliveryId, required: true, schema: { type: string } }, { $ref: '#/components/parameters/IdempotencyKey' }]
+      responses: { '200': { description: 'Queued again (`{"status":"pending"}`)' } }
   /monitoring/overview:
     get:
       tags: [Monitoring]
@@ -976,6 +1116,109 @@ components:
         idempotent_replay: { type: boolean, description: 'true = an existing order was returned for a repeated idempotency key (HTTP 200)' }
         channel: { type: string, description: the resolved channel key }
         tracking_url: { type: string }
+        trace_id: { type: string, description: 'W3C trace id of the order (from `traceparent` or generated); also `meta.trace_id` in templates' }
+    ReadyStatus:
+      type: object
+      properties:
+        status: { type: string, enum: [ok, unavailable] }
+        database: { type: boolean }
+        broker: { type: boolean }
+        draining: { type: boolean }
+        outbox: { type: object, properties: { pending: { type: integer }, oldest_age_s: { type: integer } } }
+        breakers_open: { type: object, additionalProperties: { type: string }, description: host → state }
+        time: { type: string, format: date-time }
+    BulkRequest:
+      type: object
+      required: [action]
+      properties:
+        action: { type: string, enum: [retry, resume, skip, cancel] }
+        order_ids: { type: array, items: { type: string } }
+        filter:
+          type: object
+          properties:
+            status: { $ref: '#/components/schemas/OrderStatus' }
+            workflow_key: { type: string }
+            channel: { type: string }
+            failed_stage_key: { type: string }
+            stalled_minutes: { type: integer }
+        max: { type: integer, default: 100, maximum: 500 }
+        dry_run: { type: boolean }
+        reason: { type: string }
+        compensate: { type: boolean, description: cancel only }
+    BulkResult:
+      type: object
+      properties:
+        action: { type: string }
+        matched: { type: integer }
+        succeeded: { type: integer }
+        failed: { type: integer }
+        summary: { type: string }
+        results: { type: array, items: { type: object, properties: { order_id: { type: string }, status: { type: string }, error: { type: string } } } }
+    ImportPlan:
+      type: object
+      properties:
+        workflow_key: { type: string }
+        workflow_exists: { type: boolean }
+        compared_to_version: { type: integer }
+        stages_added: { type: array, items: { type: string } }
+        stages_removed: { type: array, items: { type: string } }
+        stages_changed: { type: array, items: { type: string } }
+        transitions_added: { type: array, items: { type: string } }
+        transitions_removed: { type: array, items: { type: string } }
+        missing_variables: { type: array, items: { type: string } }
+        missing_connections: { type: array, items: { type: string } }
+        issues: { type: array, items: { type: object } }
+    AuditEntry:
+      type: object
+      properties:
+        id: { type: integer }
+        at: { type: string, format: date-time }
+        actor: { type: string }
+        roles: { type: array, items: { type: string } }
+        method: { type: string }
+        route: { type: string }
+        path: { type: string }
+        target: { type: object, additionalProperties: { type: string } }
+        status: { type: integer }
+        request_id: { type: string }
+        ip: { type: string }
+    Webhook:
+      type: object
+      properties:
+        id: { type: string }
+        name: { type: string }
+        url: { type: string }
+        events: { type: array, items: { type: string }, description: 'exact names or `order.*`; empty = all' }
+        enabled: { type: boolean }
+        description: { type: string }
+        has_secret: { type: boolean }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+    WebhookInput:
+      type: object
+      required: [name, url]
+      properties:
+        name: { type: string }
+        url: { type: string }
+        events: { type: array, items: { type: string } }
+        enabled: { type: boolean }
+        description: { type: string }
+        secret: { type: string, minLength: 16, writeOnly: true }
+    WebhookDelivery:
+      type: object
+      properties:
+        id: { type: string }
+        webhook_id: { type: string }
+        event: { type: string }
+        event_id: { type: string }
+        payload: { type: object }
+        status: { type: string, enum: [pending, delivered, failed] }
+        attempts: { type: integer }
+        next_attempt_at: { type: string, format: date-time }
+        last_status_code: { type: integer }
+        last_error: { type: string }
+        created_at: { type: string, format: date-time }
+        delivered_at: { type: string, format: date-time }
     Order:
       type: object
       properties:

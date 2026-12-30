@@ -49,6 +49,8 @@ type ApprovalSpec struct {
 	RequireComment bool                  `json:"require_comment"`
 	Timeout        time.Duration         `json:"-"`
 	TimeoutAction  string                `json:"timeout_action"`
+	EscalateAfter  time.Duration         `json:"-"`
+	EscalateRoles  []string              `json:"escalate_roles,omitempty"`
 }
 
 // Effects are side effects on the order applied by the engine.
@@ -140,6 +142,8 @@ type Deps struct {
 	Connections    ConnectionProvider
 	DefaultTimeout time.Duration
 	AllowInternal  bool
+	// EngineDB identifies the engine's own database for the AllowInternal guard.
+	EngineDB *EngineDB
 }
 
 // NewDefaultRegistry registers every built-in executor.
@@ -281,4 +285,12 @@ func decodeConfig(stage *domain.Stage, cfg any) error {
 		return fmt.Errorf("invalid %s config: %w", stage.Type, err)
 	}
 	return nil
+}
+
+// EngineDB is where the engine's own tables live.
+type EngineDB struct {
+	Host     string
+	Port     uint16
+	Database string
+	Schema   string
 }

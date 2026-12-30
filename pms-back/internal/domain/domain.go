@@ -321,6 +321,9 @@ type ApprovalTask struct {
 	DecidedBy      string         `json:"decided_by"`
 	DecidedAt      *time.Time     `json:"decided_at,omitempty"`
 	DueAt          *time.Time     `json:"due_at,omitempty"`
+	EscalateAt     *time.Time     `json:"escalate_at,omitempty"`
+	EscalateRoles  []string       `json:"escalate_roles,omitempty"`
+	EscalatedAt    *time.Time     `json:"escalated_at,omitempty"`
 	CreatedAt      time.Time      `json:"created_at"`
 }
 

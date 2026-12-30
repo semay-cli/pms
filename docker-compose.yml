@@ -83,6 +83,24 @@ services:
 
   # Optional telemetry stores for the Monitoring page (`--profile telemetry`).
   # Without them the backend keeps telemetry in Postgres. Pin the tags in production.
+  # Optional connection pooler for many instances (docker compose --profile scale).
+  # Point DATABASE_URL at it and keep DATABASE_DIRECT_URL on postgres (migrations
+  # and advisory locks must bypass transaction pooling).
+  pgbouncer:
+    image: edoburu/pgbouncer:latest
+    profiles: ["scale"]
+    environment:
+      DB_HOST: postgres
+      DB_USER: ${POSTGRES_USER:-pms}
+      DB_PASSWORD: ${POSTGRES_PASSWORD:-pms}
+      DB_NAME: ${POSTGRES_DB:-pms}
+      POOL_MODE: transaction
+      MAX_CLIENT_CONN: "2000"
+      DEFAULT_POOL_SIZE: "40"
+      AUTH_TYPE: scram-sha-256
+    ports: ["6432:5432"]
+    depends_on: [postgres]
+
   victoriametrics:
     profiles: ["telemetry"]
     image: victoriametrics/victoria-metrics:latest
@@ -109,6 +127,16 @@ services:
       API_DOCS_ENABLED: ${API_DOCS_ENABLED:-}
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-30s}
       STALL_GRACE: ${STALL_GRACE:-30s}
+      READINESS_DRAIN_DELAY: ${READINESS_DRAIN_DELAY:-5s}
+      STUCK_AFTER: ${STUCK_AFTER:-15m}
+      ORDER_RETENTION: ${ORDER_RETENTION:-}
+      RATE_LIMIT_INITIATE_PER_MIN: ${RATE_LIMIT_INITIATE_PER_MIN:-0}
+      MAX_QUEUE_DEPTH: ${MAX_QUEUE_DEPTH:-0}
+      # the mocks live on the compose network (private addresses)
+      OUTBOUND_BLOCK_PRIVATE: ${OUTBOUND_BLOCK_PRIVATE:-false}
+      OUTBOUND_ALLOW_HOSTS: ${OUTBOUND_ALLOW_HOSTS:-mock-rest,mock-soap}
+      SECRETS_KEY: ${SECRETS_KEY:-}
+      METRICS_TOKEN: ${METRICS_TOKEN:-}
       LOG_LEVEL: ${LOG_LEVEL:-info}
       # containers: JSON to stdout for `docker compose logs`; add ",file" + a volume to keep files
       LOG_OUTPUT: ${LOG_OUTPUT:-stdout}
@@ -119,6 +147,9 @@ services:
       IDEMPOTENCY_TTL_HOURS: ${IDEMPOTENCY_TTL_HOURS:-24}
       DATABASE_URL: postgres://${POSTGRES_USER:-pms}:${POSTGRES_PASSWORD:-pms}@postgres:5432/${POSTGRES_DB:-pms}?sslmode=disable
       DB_SCHEMA: pms
+      # with --profile scale: DATABASE_URL=postgres://...@pgbouncer:5432/pms?sslmode=disable&default_query_exec_mode=simple_protocol
+      DATABASE_DIRECT_URL: ${DATABASE_DIRECT_URL:-}
+      DB_POOL_MAX: ${DB_POOL_MAX:-20}
       AUTO_MIGRATE: "true"
       SEED_DEMO: ${SEED_DEMO:-false}
       MOCK_LOOKUP_DSN: postgres://${POSTGRES_USER:-pms}:${POSTGRES_PASSWORD:-pms}@postgres:5432/${POSTGRES_DB:-pms}?sslmode=disable&search_path=mock_lookup

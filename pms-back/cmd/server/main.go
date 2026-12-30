@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"github.com/jackc/pgx/v5"
 	"net/http"
 	"os"
 	"os/signal"
@@ -29,6 +30,7 @@ import (
 	"pms/internal/seed"
 	"pms/internal/store"
 	"pms/internal/telemetry"
+	"pms/internal/webhook"
 )
 
 func main() {
@@ -73,17 +75,54 @@ func contains(list []string, v string) bool {
 }
 
 func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *telemetry.Recorder) error {
-	pool, err := db.Connect(ctx, cfg.DatabaseURL, cfg.DBSchema)
+	pool, err := db.Connect(ctx, cfg.DatabaseURL, cfg.DBSchema, cfg.DBPoolMax)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
+	// direct pool: migrations and session advisory locks must not go through
+	// a transaction-pooling proxy such as PgBouncer
+	lockPool := pool
+	if cfg.DatabaseDirectURL != "" {
+		lp, err := db.Connect(ctx, cfg.DatabaseDirectURL, cfg.DBSchema, 4)
+		if err != nil {
+			return fmt.Errorf("direct database: %w", err)
+		}
+		defer lp.Close()
+		lockPool = lp
+	}
 	if cfg.AutoMigrate {
-		if err := db.Migrate(ctx, pool, cfg.DBSchema); err != nil {
+		if err := db.Migrate(ctx, lockPool, cfg.DBSchema); err != nil {
 			return err
 		}
 	}
 	st := store.New(pool)
+	st.Locks = lockPool
+	if cfg.SecretsKey != "" {
+		if err := st.SetSecretsKey(cfg.SecretsKey); err != nil {
+			return err
+		}
+		_ = db.WithLock(ctx, lockPool, "pms:encrypt-secrets:"+cfg.DBSchema, func() error {
+			n, err := st.EncryptPlainSecrets(ctx)
+			if err != nil {
+				log.Error("encrypting stored secrets failed", zap.Error(err))
+			} else if n > 0 {
+				log.Info("encrypted secrets that were stored in plain text", zap.Int("count", n))
+			}
+			return nil
+		})
+	} else if strings.EqualFold(cfg.AppEnv, "production") {
+		log.Warn("SECRETS_KEY is not set: secret variables and connection DSNs are stored in plain text")
+	}
+	if cfg.DatabaseReadURL != "" {
+		rp, err := db.Connect(ctx, cfg.DatabaseReadURL, cfg.DBSchema, cfg.DBPoolMax)
+		if err != nil {
+			return fmt.Errorf("read replica: %w", err)
+		}
+		defer rp.Close()
+		st.Read = rp
+		log.Info("read replica enabled for order lists and stats")
+	}
 	if tel != nil {
 		stores, err := telemetry.OpenStores(cfg.Telemetry, pool)
 		if err != nil {
@@ -100,7 +139,7 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 	if cfg.SeedDemo {
 		// under a lock: instances starting together would race on the
 		// check-then-insert of the demo data
-		if err := db.WithLock(ctx, pool, "pms:seed:"+cfg.DBSchema, func() error { return seed.Run(ctx, st, cfg) }); err != nil {
+		if err := db.WithLock(ctx, lockPool, "pms:seed:"+cfg.DBSchema, func() error { return seed.Run(ctx, st, cfg) }); err != nil {
 			log.Warn("demo seed failed", zap.Error(err))
 		}
 	}
@@ -124,11 +163,24 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 	}
 	defer b.Close()
 
+	oc := cfg.Outbound
+	outbound := executor.NewOutbound(oc.BlockPrivate, oc.AllowHosts, oc.MaxPerHost, oc.BreakerFailures, oc.BreakerCooldown)
+	outbound.OnStateChange = func(host string, open bool) {
+		if open {
+			log.Warn("circuit breaker opened: calls to this host fail fast", zap.String("host", host), zap.Duration("cooldown", oc.BreakerCooldown))
+			tel.Inc("breaker_opened", "host", host)
+		} else {
+			log.Info("circuit breaker closed: host is answering again", zap.String("host", host))
+		}
+	}
+	log.Info("outbound calls", zap.Bool("block_private", oc.BlockPrivate), zap.Strings("allow_hosts", oc.AllowHosts),
+		zap.Int("max_per_host", oc.MaxPerHost), zap.Int("breaker_failures", oc.BreakerFailures))
 	deps := &executor.Deps{
-		HTTP:           &http.Client{Timeout: 0}, // per-request timeouts via context
+		HTTP:           &http.Client{Timeout: 0, Transport: outbound}, // per-request timeouts via context
 		Connections:    st,
 		DefaultTimeout: cfg.DefaultHTTPTimeout,
 		AllowInternal:  cfg.AllowInternalSQL,
+		EngineDB:       engineDB(cfg),
 	}
 	runner := &executor.Runner{Registry: executor.NewDefaultRegistry(deps), Deps: deps}
 	eng := engine.New(st, b, runner)
@@ -137,6 +189,21 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 	eng.Telemetry = tel
 
 	eng.StallGrace = cfg.StallGrace
+	hooks := &webhook.Dispatcher{Store: st, Client: &http.Client{Transport: outbound}, Log: log.Named("webhook"),
+		OnResult: func(event string, ok bool) {
+			tel.Inc("webhook_deliveries", "event", event, "result", map[bool]string{true: "ok", false: "error"}[ok])
+		}}
+	eng.Webhooks = hooks
+	go hooks.Run(ctx, 2*time.Second)
+	if tel != nil && cfg.Ops.StuckAfter > 0 {
+		tel.AddGauge(stalledGauge(ctx, st, cfg.Ops.StuckAfter))
+	}
+
+	// background safety nets: every instance runs them; the work is shared
+	// through row leases (outbox) and advisory locks (sweeper, retention)
+	go eng.RunOutboxRelay(ctx, 2*time.Second)
+	go eng.RunSweeper(ctx, engine.SweeperConfig{Every: cfg.Ops.SweepEvery, StuckAfter: cfg.Ops.StuckAfter})
+	go housekeeping(ctx, st, cfg, log)
 
 	errCh := make(chan error, 2)
 	consumerDone := make(chan struct{})
@@ -159,14 +226,25 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 			return err
 		}
 		srv := &api.Server{Cfg: cfg, Store: st, Engine: eng, Auth: a, Broker: b, OpenAPI: pmsapi.OpenAPISpec, Log: log.Named("http"),
-			Telemetry: tel}
-		go purgeIdempotencyKeys(ctx, st, log)
+			Telemetry: tel, Outbound: outbound, Webhooks: hooks}
 		fapp := srv.App()
 		app = fapp
 		go func() {
 			log.Info("http listening", zap.String("addr", cfg.HTTPAddr), zap.Bool("keycloak_enabled", cfg.Keycloak.Enabled),
 				zap.String("default_channel", cfg.DefaultChannel), zap.Bool("channel_required", cfg.ChannelRequired))
 			if err := fapp.Listen(cfg.HTTPAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				errCh <- err
+			}
+		}()
+	}
+
+	if cfg.Mode == "worker" {
+		// probes and metrics for worker pods
+		ops := (&api.Server{Cfg: cfg, Store: st, Engine: eng, Broker: b, Log: log.Named("http"), Telemetry: tel, Outbound: outbound}).OpsApp()
+		app = ops
+		go func() {
+			log.Info("ops endpoints listening (health, metrics)", zap.String("addr", cfg.HTTPAddr))
+			if err := ops.Listen(cfg.HTTPAddr); err != nil && !errors.Is(err, http.ErrServerClosed) {
 				errCh <- err
 			}
 		}()
@@ -185,7 +263,14 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 	// after that, so in-flight work can record its result.
 	deadline := time.Now().Add(cfg.ShutdownTimeout)
 	if app != nil {
-		_ = app.ShutdownWithTimeout(cfg.ShutdownTimeout)
+		// readiness turns 503 first, so load balancers stop sending traffic
+		// before the listener closes
+		api.SetDraining()
+		if d := cfg.HTTP.DrainDelay; d > 0 && d < cfg.ShutdownTimeout {
+			log.Info("draining: readiness is now 503", zap.Duration("delay", d))
+			time.Sleep(d)
+		}
+		_ = app.ShutdownWithTimeout(time.Until(deadline))
 	}
 	select {
 	case <-consumerDone:
@@ -198,9 +283,10 @@ func run(ctx context.Context, cfg config.Config, log, base *zap.Logger, tel *tel
 	return nil
 }
 
-// purgeIdempotencyKeys deletes expired Idempotency-Key records and stale
-// sign-in attempt counters hourly.
-func purgeIdempotencyKeys(ctx context.Context, st *store.Store, log *zap.Logger) {
+// housekeeping runs hourly: expired idempotency keys, stale sign-in and
+// rate-limit counters, and (ORDER_RETENTION) finished orders. Deletes are
+// idempotent; retention runs on one instance at a time.
+func housekeeping(ctx context.Context, st *store.Store, cfg config.Config, log *zap.Logger) {
 	t := time.NewTicker(time.Hour)
 	defer t.Stop()
 	for {
@@ -212,10 +298,54 @@ func purgeIdempotencyKeys(ctx context.Context, st *store.Store, log *zap.Logger)
 		if _, err := st.PurgeLoginAttempts(ctx, time.Hour); err != nil && ctx.Err() == nil {
 			log.Warn("purge login attempts failed", zap.Error(err))
 		}
+		if err := st.PurgeRateLimits(ctx); err != nil && ctx.Err() == nil {
+			log.Warn("purge rate limits failed", zap.Error(err))
+		}
+		if _, err := st.PurgeDeliveries(ctx, 7*24*time.Hour); err != nil && ctx.Err() == nil {
+			log.Warn("purge webhook deliveries failed", zap.Error(err))
+		}
+		if cfg.Ops.AuditRetention > 0 {
+			if _, err := st.PurgeAudit(ctx, cfg.Ops.AuditRetention); err != nil && ctx.Err() == nil {
+				log.Warn("purge audit log failed", zap.Error(err))
+			}
+		}
+		if age := cfg.Ops.OrderRetention; age > 0 {
+			_, _ = st.TryLocked(ctx, "pms:order-retention", func() error {
+				n, err := st.PurgeFinishedOrders(ctx, age, 500)
+				if err != nil && ctx.Err() == nil {
+					log.Warn("order retention failed", zap.Error(err))
+				} else if n > 0 {
+					log.Info("deleted finished orders past retention", zap.Int64("count", n), zap.Duration("retention", age))
+				}
+				return nil
+			})
+		}
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
 		}
 	}
+}
+
+// stalledGauge reports active orders unchanged for longer than after.
+func stalledGauge(ctx context.Context, st *store.Store, after time.Duration) telemetry.GaugeFunc {
+	return func() []telemetry.GaugeValue {
+		qctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		n, err := st.CountStalled(qctx, after)
+		if err != nil {
+			return nil
+		}
+		return []telemetry.GaugeValue{{Name: "orders_stalled", Value: float64(n)}}
+	}
+}
+
+// engineDB identifies the engine database for the ALLOW_INTERNAL_SQL guard.
+func engineDB(cfg config.Config) *executor.EngineDB {
+	pc, err := pgx.ParseConfig(cfg.DatabaseURL)
+	if err != nil {
+		return nil
+	}
+	return &executor.EngineDB{Host: pc.Host, Port: pc.Port, Database: pc.Database, Schema: cfg.DBSchema}
 }

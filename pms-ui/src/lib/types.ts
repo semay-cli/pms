@@ -339,3 +339,75 @@ export interface MonitoringSettings {
   dropped_logs: number
   stores: { metrics?: TelemetryUsage; logs?: TelemetryUsage }
 }
+
+export type BulkAction = 'retry' | 'resume' | 'skip' | 'cancel'
+export interface BulkRequest {
+  action: BulkAction
+  order_ids?: string[]
+  filter?: { status?: string; workflow_key?: string; channel?: string; failed_stage_key?: string; stalled_minutes?: number }
+  max?: number
+  dry_run?: boolean
+  reason?: string
+  compensate?: boolean
+  retry?: { stage_key?: string; force?: boolean }
+  skip?: { outcome?: string; reason?: string }
+}
+export interface BulkResult {
+  action: BulkAction
+  matched: number
+  dry_run?: boolean
+  order_ids?: string[]
+  succeeded?: number
+  failed?: number
+  summary?: string
+  results?: { order_id: string; status?: string; error?: string }[]
+}
+
+export interface AuditEntry {
+  id: number
+  at: string
+  actor: string
+  roles: string[]
+  method: string
+  route: string
+  path: string
+  target?: Record<string, string>
+  status: number
+  request_id: string
+  ip: string
+}
+
+export interface Webhook {
+  id: string
+  name: string
+  url: string
+  events: string[]
+  has_secret: boolean
+  enabled: boolean
+  description: string
+  created_at: string
+  updated_at: string
+}
+export interface WebhookDelivery {
+  id: number
+  webhook_id: string
+  event: string
+  event_id: number
+  payload: unknown
+  status: 'pending' | 'delivered' | 'failed'
+  attempts: number
+  next_attempt_at: string
+  last_status_code?: number
+  last_error: string
+  created_at: string
+  delivered_at?: string
+}
+
+export interface ReadyStatus {
+  status: 'ok' | 'unavailable'
+  database: boolean
+  broker?: boolean
+  draining?: boolean
+  outbox?: { pending: number; oldest_age_s?: number }
+  breakers_open?: Record<string, string>
+}

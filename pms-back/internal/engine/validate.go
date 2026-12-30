@@ -156,5 +156,20 @@ func (e *Engine) validateConfig(s *domain.Stage, add func(level, stage, format s
 				seen[b.Name] = true
 			}
 		}
+	case domain.StageApproval:
+		var c executor.ApprovalConfig
+		if err := json.Unmarshal(s.Config, &c); err != nil {
+			add("error", s.Key, "invalid config: %v", err)
+		} else {
+			if c.EscalateAfterSeconds > 0 && len(c.EscalateRoles) == 0 {
+				add("error", s.Key, "escalation needs at least one escalation role")
+			}
+			if c.EscalateAfterSeconds < 0 || c.TimeoutSeconds < 0 {
+				add("error", s.Key, "timeouts must not be negative")
+			}
+			if c.EscalateAfterSeconds > 0 && c.TimeoutSeconds > 0 && c.EscalateAfterSeconds >= c.TimeoutSeconds {
+				add("warning", s.Key, "escalation (%ds) happens at or after the timeout (%ds), so it never takes effect", c.EscalateAfterSeconds, c.TimeoutSeconds)
+			}
+		}
 	}
 }

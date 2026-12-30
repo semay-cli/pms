@@ -4,6 +4,7 @@
 import type {
   ApprovalTask, Channel, Connection, Issue, Order, OrderEvent, Principal, StageExecution, StageRef, StageTypeInfo,
   TestResult, Variable, VersionRevision, Workflow, WorkflowVersion, MonitoringOverview, MonitoringSettings, LogLine,
+  BulkRequest, BulkResult, AuditEntry, Webhook, WebhookDelivery, ReadyStatus,
 } from './types'
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined)?.replace(/\/$/, '') ?? ''
@@ -92,7 +93,7 @@ export const api = {
   /** The UI identifies itself as channel "web" unless another channel is chosen. */
   initiate: (b: { workflow_key: string; version?: number; payload: unknown; external_ref?: string; allow_draft?: boolean; metadata?: unknown; channel?: string }, idempotencyKey?: string) =>
     post<{ order_id: string; reference: string; status: string; channel: string }>('/orders/initiate', { channel: 'web', ...b }, idempotencyKey ? { 'Idempotency-Key': idempotencyKey } : undefined),
-  orders: (q: { status?: string; workflow?: string; channel?: string; q?: string; limit?: number; offset?: number }) => {
+  orders: (q: { status?: string; workflow?: string; channel?: string; q?: string; failed_stage?: string; stalled_minutes?: number; limit?: number; offset?: number }) => {
     const p = new URLSearchParams()
     Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
     return get<{ items: Order[]; total: number }>(`/orders?${p}`)
@@ -121,6 +122,19 @@ export const api = {
   deleteVariable: (id: string) => del<void>(`/variables/${id}`),
 
   brokerStats: () => get<Record<string, any>>('/admin/broker'),
+  ready: () => fetch(`${BASE}/api/v1/health/ready`).then((r) => r.json() as Promise<ReadyStatus>),
+  bulkOrders: (b: BulkRequest) => post<BulkResult>('/orders/bulk', b),
+  audit: (q: { actor?: string; q?: string; before?: number; limit?: number }) => {
+    const p = new URLSearchParams()
+    Object.entries(q).forEach(([k, v]) => v !== undefined && v !== '' && p.set(k, String(v)))
+    return get<AuditEntry[]>(`/admin/audit?${p}`)
+  },
+  webhooks: () => get<Webhook[]>('/admin/webhooks'),
+  saveWebhook: (w: Partial<Webhook> & { secret?: string }) => (w.id ? put<Webhook>(`/admin/webhooks/${w.id}`, w) : post<Webhook>('/admin/webhooks', w)),
+  deleteWebhook: (id: string) => del<void>(`/admin/webhooks/${id}`),
+  webhookDeliveries: (id: string, status = '') => get<WebhookDelivery[]>(`/admin/webhooks/${id}/deliveries?status=${status}`),
+  testWebhook: (id: string) => post<{ ok: boolean; status_code: number; took_ms: number; error?: string }>(`/admin/webhooks/${id}/test`),
+  redeliver: (deliveryId: number) => post<{ status: string }>(`/admin/webhook-deliveries/${deliveryId}/redeliver`),
 
   monitoringOverview: (range: string) => get<MonitoringOverview>(`/monitoring/overview?range=${encodeURIComponent(range)}`),
   monitoringLogs: (q: { range: string; level?: string; q?: string; before?: number; limit?: number }) => {

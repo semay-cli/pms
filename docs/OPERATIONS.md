@@ -1,6 +1,6 @@
 # Operations: logging, idempotency, channels, stage controls, monitoring and scaling
 
-This guide covers six topics that help you run and troubleshoot the engine:
+This guide covers six topics (production hardening has its own guide, [PRODUCTION.md](PRODUCTION.md)) that help you run and troubleshoot the engine:
 
 | Feature | What it gives you | Configure in |
 |---|---|---|
@@ -9,6 +9,7 @@ This guide covers six topics that help you run and troubleshoot the engine:
 | [Channels](#3-channels) | Every order records where it came from (web, mobile, partner…); only configured channels are accepted | Settings → **Order channels**, `/api/v1/channels`, `DEFAULT_CHANNEL`, `CHANNEL_REQUIRED` |
 | [Stage controls](#4-stage-controls-skippable--retryable) | Per stage: may operators skip it? may it be retried (automatically or manually)? | Builder → stage → **Reliability** tab |
 | [Monitoring](#5-monitoring) | Charts and tables of API traffic, stage executions, order events, runtime, plus searchable captured logs; kept 2 days by default | **Monitoring** page, `TELEMETRY_*` |
+| [Production](PRODUCTION.md) | Outbox, sweeper, probes, backpressure, SSRF guard and breakers, secret encryption, Prometheus and alerts, audit log, webhooks, bulk actions, escalation, Helm/CI/k6 | [docs/PRODUCTION.md](PRODUCTION.md) |
 | [Several instances](#6-running-several-instances) | Scale out behind a load balancer; crashes and rolling deploys don't lose or duplicate stage runs; API docs off in production | `APP_ENV`, `API_DOCS_ENABLED`, `SHUTDOWN_TIMEOUT`, `STALL_GRACE` |
 
 Code: `internal/logging`, `internal/api/idempotency.go`, `internal/api/router.go` (`requestLogger`), `internal/store/channels.go`,
@@ -314,5 +315,9 @@ UI hides its *API docs* link. Set `API_DOCS_ENABLED=true` to keep them in produc
 | Flag defaults, channel rules, fingerprint canonicalisation, validation warning | `pms-back/internal/engine/features_test.go` |
 | Sinks, levels, JSON file output, context loggers | `pms-back/internal/logging/logging_test.go` |
 | Shared sign-in throttle (needs `PMS_TEST_DATABASE_URL`, skipped otherwise) | `pms-back/internal/store/login_attempts_test.go` |
+| Secret redaction (raw, JSON- and URL-escaped) | `pms-back/internal/engine/redact_test.go` |
+| SSRF guard, bulkhead, circuit breaker, URL masking, internal SQL guard | `pms-back/internal/executor/outbound_test.go` |
+| Encryption at rest | `pms-back/internal/store/crypto_test.go` |
+| Webhook signature, event matching, backoff | `pms-back/internal/webhook/webhook_test.go` |
 | Telemetry: aggregation under concurrency, log capture and levels, buffer drops, quantiles, overview building, VictoriaMetrics/VictoriaLogs wire formats | `pms-back/internal/telemetry/telemetry_test.go` |
 | End to end: channels accepted and rejected, key replay and key reuse (422), operation replay, locked stage | `./scripts/fixtures.sh run -tag channels`, `-tag idempotency`, `-tag operator-controls` |

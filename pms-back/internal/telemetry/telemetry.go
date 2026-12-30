@@ -90,6 +90,9 @@ type Recorder struct {
 
 	mu  sync.Mutex
 	acc map[string]*accum
+	// cum holds totals since start for GET /metrics (Prometheus scrapes
+	// cumulative counters); acc holds the delta since the last flush.
+	cum map[string]*accum
 	fmu sync.Mutex // one flush at a time (concurrent upserts of the same rows could deadlock)
 
 	gmu    sync.Mutex
@@ -171,14 +174,17 @@ func (r *Recorder) Observe(name string, ms float64, labels ...string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	a := r.series(name, Histogram, labels)
+	a, c := r.series(name, Histogram, labels)
 	if a == nil {
 		return
 	}
-	a.count++
-	a.sum += ms
-	a.max = math.Max(a.max, ms)
-	a.buckets[bucketIndex(ms)]++
+	b := bucketIndex(ms)
+	for _, x := range []*accum{a, c} {
+		x.count++
+		x.sum += ms
+		x.max = math.Max(x.max, ms)
+		x.buckets[b]++
+	}
 }
 
 // Inc adds one to a counter.
@@ -188,8 +194,9 @@ func (r *Recorder) Inc(name string, labels ...string) {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if a := r.series(name, Counter, labels); a != nil {
+	if a, c := r.series(name, Counter, labels); a != nil {
 		a.count++
+		c.count++
 	}
 }
 
@@ -203,26 +210,38 @@ func (r *Recorder) AddGauge(f GaugeFunc) {
 	r.gmu.Unlock()
 }
 
-// series finds or creates a series; the caller holds r.mu.
-func (r *Recorder) series(name string, kind Kind, kv []string) *accum {
+// series finds or creates a series (delta and cumulative); the caller holds r.mu.
+func (r *Recorder) series(name string, kind Kind, kv []string) (*accum, *accum) {
 	labels := make(map[string]string, len(kv)/2)
 	for i := 0; i+1 < len(kv); i += 2 {
 		// copies: callers may pass zero-copy strings (fiber) whose bytes are reused
 		labels[strings.Clone(kv[i])] = strings.Clone(truncate(kv[i+1], 200))
 	}
 	key := name + "|" + LabelsKey(labels)
-	a := r.acc[key]
-	if a == nil {
-		if len(r.acc) > 20000 { // cardinality guard
-			return nil
-		}
-		a = &accum{name: name, kind: kind, labels: labels}
+	mk := func() *accum {
+		a := &accum{name: name, kind: kind, labels: labels}
 		if kind == Histogram {
 			a.buckets = make([]int64, len(Bounds)+1)
 		}
+		return a
+	}
+	c := r.cum[key]
+	if c == nil {
+		if len(r.cum) > 20000 { // cardinality guard
+			return nil, nil
+		}
+		if r.cum == nil {
+			r.cum = map[string]*accum{}
+		}
+		c = mk()
+		r.cum[key] = c
+	}
+	a := r.acc[key]
+	if a == nil {
+		a = mk()
 		r.acc[key] = a
 	}
-	return a
+	return a, c
 }
 
 func bucketIndex(ms float64) int {

@@ -1,0 +1,6 @@
+apiVersion: v2
+name: pms
+description: PMS workflow and order orchestration engine (API + workers, UI served by the API)
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

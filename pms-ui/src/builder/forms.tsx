@@ -226,11 +226,24 @@ export function ApprovalForm({ stage, set, ro }: FormProps) {
           <Select value={c.timeout_action ?? 'reject'} disabled={ro} onChange={(e) => set({ timeout_action: e.target.value })} className="h-8 text-xs">
             <option value="reject">Auto-reject (outcome rejected)</option>
             <option value="approve">Auto-approve (outcome approved)</option>
-            <option value="timeout">Escalate (follow the "timeout" transition)</option>
+            <option value="timeout">Follow the "timeout" transition</option>
             <option value="fail">Fail the order</option>
           </Select>
         </Field>
       </div>
+      <Section title="Escalation" hint="still pending after a while? also offer it to more roles">
+        <div className="grid grid-cols-2 gap-2">
+          <Field label="Escalate after (seconds, 0 = never)">
+            <Input type="number" min={0} value={c.escalate_after_seconds ?? 0} disabled={ro} onChange={(e) => set({ escalate_after_seconds: Number(e.target.value) })} className="h-8 text-xs" />
+          </Field>
+          <Field label="Escalation roles" hint="comma separated">
+            <Input value={((c.escalate_roles as string[] | undefined) ?? []).join(', ')} disabled={ro}
+              onChange={(e) => set({ escalate_roles: e.target.value.split(',').map((s) => s.trim()).filter(Boolean) })}
+              className="h-8 font-mono text-xs" placeholder="approval_manager" />
+          </Field>
+        </div>
+        <p className="mt-1 text-xs text-slate-500">The task stays with the original roles and is added to the escalation roles' inbox (event <code>approval.escalated</code>).</p>
+      </Section>
       <p className="text-xs text-slate-500">Downstream stages can use <code>steps.{stage.key}.response.decision</code>, <code>.approved</code>, <code>.comment</code>, <code>.decided_by</code>, <code>.decided_at</code>.</p>
     </div>
   )

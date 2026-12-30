@@ -24,6 +24,8 @@ templates, response extractors, routing rules and approval rules are all data.
 |---|---|
 | [docs/FIXTURES.md](docs/FIXTURES.md) | **Start here**: the demo workflows, fake users, fake customers, the end-to-end scenarios (seed + regression run), and SQL to follow them in the database |
 | [docs/OPERATIONS.md](docs/OPERATIONS.md) | Troubleshooting and operating: zap logging (stdout/file, fields, jq recipes), idempotency (`Idempotency-Key`), order channels, the per-stage skippable/retryable controls, and the **Monitoring** page (telemetry in Postgres or VictoriaMetrics, 2-day retention) |
+| [docs/PRODUCTION.md](docs/PRODUCTION.md) | Running it for real traffic: go-live checklist, transactional outbox, sweeper, probes, rate limits and load shedding, SSRF guard and circuit breakers, secret encryption, Prometheus metrics and alert rules, audit log, signed webhooks, bulk actions, approval escalation, workflow promotion, PgBouncer/replica/retention/backups, Helm chart, CI, k6 |
+| [docs/design/PARALLEL_BRANCHES.md](docs/design/PARALLEL_BRANCHES.md) | Design proposal (not implemented): parallel branches with fan-out and join |
 | [docs/WORKFLOW_DATA_GUIDE.md](docs/WORKFLOW_DATA_GUIDE.md) | Building workflows on the mock services, chaining one service's response into the next, and the exact request/response/context at order start, at every stage and between stages (with an importable tutorial workflow) |
 | [docs/USER_GUIDE.md](docs/USER_GUIDE.md) | Walkthrough: build a workflow in the UI, test stages, run & monitor orders, approvals |
 | [TECHNICAL.md](TECHNICAL.md) | Architecture, data model, engine semantics, stage configuration reference, templating, reliability, security, configuration |

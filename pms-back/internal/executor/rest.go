@@ -203,7 +203,11 @@ func sendHTTP(ctx context.Context, client *http.Client, timeout time.Duration, r
 	}
 	if insecure {
 		c := *client
-		c.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // user opt-in
+		if ob, ok := client.Transport.(*Outbound); ok {
+			c.Transport = ob.Insecure() // keep the SSRF guard, bulkhead and breaker
+		} else {
+			c.Transport = &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}} //nolint:gosec // user opt-in
+		}
 		client = &c
 	}
 	if timeout > 0 {
@@ -221,6 +225,9 @@ func sendHTTP(ctx context.Context, client *http.Client, timeout time.Duration, r
 	}
 	for k, v := range rh.Headers {
 		hreq.Header.Set(k, v)
+	}
+	if tid := TraceID(ctx); tid != "" && hreq.Header.Get("traceparent") == "" {
+		hreq.Header.Set("traceparent", traceParent(tid))
 	}
 	start := time.Now()
 	resp, err := client.Do(hreq)
@@ -309,16 +316,62 @@ func maskHTTP(rh *resolvedHTTP) any {
 	cp.Headers = map[string]string{}
 	for k, v := range rh.Headers {
 		lk := strings.ToLower(k)
-		if lk == "authorization" || strings.Contains(lk, "api-key") || strings.Contains(lk, "token") || strings.Contains(lk, "secret") {
-			if len(v) > 10 {
-				v = v[:6] + "…(masked)"
-			} else {
-				v = "(masked)"
-			}
+		if lk == "authorization" || lk == "cookie" || strings.Contains(lk, "api-key") || strings.Contains(lk, "apikey") ||
+			strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "password") {
+			v = maskValue(v)
 		}
 		cp.Headers[k] = v
 	}
+	cp.URL = maskURL(rh.URL)
 	return cp
+}
+
+func maskValue(v string) string {
+	if len(v) > 10 {
+		return v[:6] + "…(masked)"
+	}
+	return "(masked)"
+}
+
+// sensitiveParam reports query parameter names that usually carry credentials.
+func sensitiveParam(name string) bool {
+	n := strings.ToLower(strings.NewReplacer("-", "", "_", "").Replace(name))
+	switch n {
+	case "key", "apikey", "token", "accesstoken", "authtoken", "secret", "clientsecret", "password", "pass", "pwd",
+		"signature", "sig", "code", "auth", "authorization", "sessionid", "session":
+		return true
+	}
+	return strings.HasSuffix(n, "token") || strings.HasSuffix(n, "secret") || strings.HasSuffix(n, "apikey") || strings.HasSuffix(n, "password")
+}
+
+// maskURL masks credential-like query parameters and userinfo in a URL
+// (api_key=… in the query string, https://user:pass@host).
+func maskURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || (u.RawQuery == "" && u.User == nil) {
+		return raw
+	}
+	if u.User != nil {
+		if _, has := u.User.Password(); has {
+			u.User = url.UserPassword(u.User.Username(), "masked")
+		}
+	}
+	if u.RawQuery != "" {
+		q := u.Query()
+		changed := false
+		for k, vs := range q {
+			if sensitiveParam(k) {
+				for i := range vs {
+					vs[i] = maskValue(vs[i])
+				}
+				changed = true
+			}
+		}
+		if changed {
+			u.RawQuery = q.Encode()
+		}
+	}
+	return u.String()
 }
 
 func setDefault(h map[string]string, k, v string) {

@@ -32,6 +32,7 @@ type Config struct {
 
 	DatabaseURL   string
 	DBSchema      string
+	DBPoolMax     int // DB_POOL_MAX, per instance
 	AutoMigrate   bool
 	SeedDemo      bool
 	MockLookupDSN string
@@ -70,6 +71,67 @@ type Config struct {
 	IdempotencyTTL time.Duration
 
 	Telemetry TelemetryConfig
+
+	HTTP     HTTPConfig
+	Ops      OpsConfig
+	Outbound OutboundConfig
+	// SecretsKey (base64, 32 bytes) encrypts secret variables and connection
+	// DSNs at rest (AES-256-GCM). Empty = stored in plain text.
+	SecretsKey string
+	// DatabaseReadURL: optional read replica for list/search/stats queries.
+	DatabaseReadURL string
+	// DatabaseDirectURL bypasses a transaction-pooling proxy (PgBouncer) for
+	// migrations and session advisory locks. Empty = DATABASE_URL.
+	DatabaseDirectURL string
+	// MetricsToken protects GET /metrics (Prometheus). Empty with
+	// MetricsEnabled = open (put it on an internal network).
+	MetricsEnabled bool
+	MetricsToken   string
+}
+
+// HTTPConfig: server limits and backpressure.
+type HTTPConfig struct {
+	ReadTimeout  time.Duration
+	WriteTimeout time.Duration
+	IdleTimeout  time.Duration
+	BodyLimitMB  int
+	// InitiateBodyLimitKB caps POST /orders/initiate bodies (payloads).
+	InitiateBodyLimitKB int
+	// RateLimitInitiate: initiates per minute per caller (subject) and
+	// channel, enforced across instances. 0 = off.
+	RateLimitInitiate int
+	// MaxQueueDepth: initiate answers 503 while the work queue holds more
+	// messages than this. 0 = off.
+	MaxQueueDepth int
+	// DrainDelay: on SIGTERM, /health/ready turns 503 this long before the
+	// listener stops, so load balancers take the instance out first.
+	DrainDelay time.Duration
+}
+
+// OpsConfig: background safety nets and data retention.
+type OpsConfig struct {
+	SweepEvery time.Duration
+	StuckAfter time.Duration // flag active orders unchanged this long (0 = off)
+	// OrderRetention deletes finished orders (and their executions, events,
+	// approvals) older than this. 0 = keep forever.
+	OrderRetention time.Duration
+	// AuditRetention deletes audit log entries older than this (0 = keep).
+	AuditRetention time.Duration
+}
+
+// OutboundConfig guards and shapes calls made by REST/SOAP stages.
+type OutboundConfig struct {
+	// BlockPrivate refuses loopback, private, link-local and metadata
+	// addresses (SSRF guard). Default: on in production.
+	BlockPrivate bool
+	// AllowHosts: hosts or CIDRs allowed even when BlockPrivate is on.
+	AllowHosts []string
+	// MaxPerHost caps concurrent calls to one host per instance (0 = off).
+	MaxPerHost int
+	// Circuit breaker per host: open after BreakerFailures consecutive
+	// failures, retry one call after BreakerCooldown. 0 failures = off.
+	BreakerFailures int
+	BreakerCooldown time.Duration
 }
 
 // TelemetryConfig drives the Monitoring page's data collection.
@@ -146,6 +208,7 @@ func Load() Config {
 
 		DatabaseURL:   get("DATABASE_URL", "host=localhost user=bushu password=default@123 dbname=pms port=5432 sslmode=disable"),
 		DBSchema:      get("DB_SCHEMA", "pms"),
+		DBPoolMax:     getInt("DB_POOL_MAX", 20),
 		AutoMigrate:   getBool("AUTO_MIGRATE", true),
 		SeedDemo:      getBool("SEED_DEMO", false),
 		MockLookupDSN: get("MOCK_LOOKUP_DSN", ""),
@@ -203,6 +266,35 @@ func Load() Config {
 			LogMaxRows:         getInt("TELEMETRY_LOG_MAX_ROWS", 500000),
 			Instance:           get("TELEMETRY_INSTANCE", ""),
 		},
+
+		HTTP: HTTPConfig{
+			ReadTimeout:         getDuration("HTTP_READ_TIMEOUT", 60*time.Second),
+			WriteTimeout:        getDuration("HTTP_WRITE_TIMEOUT", 60*time.Second),
+			IdleTimeout:         getDuration("HTTP_IDLE_TIMEOUT", 120*time.Second),
+			BodyLimitMB:         getInt("HTTP_BODY_LIMIT_MB", 20),
+			InitiateBodyLimitKB: getInt("INITIATE_BODY_LIMIT_KB", 1024),
+			RateLimitInitiate:   getInt("RATE_LIMIT_INITIATE_PER_MIN", 0),
+			MaxQueueDepth:       getInt("MAX_QUEUE_DEPTH", 0),
+			DrainDelay:          getDuration("READINESS_DRAIN_DELAY", 5*time.Second),
+		},
+		Ops: OpsConfig{
+			SweepEvery:     getDuration("SWEEP_INTERVAL", time.Minute),
+			StuckAfter:     getDuration("STUCK_AFTER", 15*time.Minute),
+			OrderRetention: getDuration("ORDER_RETENTION", 0),
+			AuditRetention: getDuration("AUDIT_RETENTION", 365*24*time.Hour),
+		},
+		Outbound: OutboundConfig{
+			BlockPrivate:    getBool("OUTBOUND_BLOCK_PRIVATE", isProduction(appEnv)),
+			AllowHosts:      splitList(get("OUTBOUND_ALLOW_HOSTS", "")),
+			MaxPerHost:      getInt("OUTBOUND_MAX_PER_HOST", 32),
+			BreakerFailures: getInt("BREAKER_FAILURES", 5),
+			BreakerCooldown: getDuration("BREAKER_COOLDOWN", 30*time.Second),
+		},
+		SecretsKey:        get("SECRETS_KEY", ""),
+		DatabaseReadURL:   get("DATABASE_READ_URL", ""),
+		DatabaseDirectURL: get("DATABASE_DIRECT_URL", ""),
+		MetricsEnabled:    getBool("METRICS_ENABLED", true),
+		MetricsToken:      get("METRICS_TOKEN", ""),
 	}
 }
 

@@ -46,7 +46,7 @@ func (e *Engine) Decide(ctx context.Context, taskID string, req DecisionRequest,
 	}
 	actor := p.Display()
 	ob := &outbox{}
-	err = e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err = e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		o, err := e.Store.GetOrder(ctx, tx, t.OrderID, true) // lock order first (same order as cancel)
 		if err != nil {
 			return err
@@ -104,7 +104,7 @@ func (e *Engine) approvalTimeout(ctx context.Context, msg *domain.EngineMessage)
 		}
 	}
 	ob := &outbox{}
-	err = e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err = e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		lo, err := e.Store.GetOrder(ctx, tx, msg.OrderID, true)
 		if err != nil {
 			return err
@@ -176,7 +176,7 @@ type RetryRequest struct {
 func (e *Engine) Retry(ctx context.Context, orderID string, req RetryRequest, actor string) (*domain.Order, error) {
 	ob := &outbox{}
 	var out *domain.Order
-	err := e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err := e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		o, err := e.Store.GetOrder(ctx, tx, orderID, true)
 		if err != nil {
 			return err
@@ -255,7 +255,7 @@ type CancelRequest struct {
 func (e *Engine) Cancel(ctx context.Context, orderID string, req CancelRequest, actor string) (*domain.Order, error) {
 	ob := &outbox{}
 	var out *domain.Order
-	err := e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err := e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		o, err := e.Store.GetOrder(ctx, tx, orderID, true)
 		if err != nil {
 			return err
@@ -315,7 +315,7 @@ type SkipRequest struct {
 func (e *Engine) Skip(ctx context.Context, orderID string, req SkipRequest, actor string) (*domain.Order, error) {
 	ob := &outbox{}
 	var out *domain.Order
-	err := e.Store.Tx(ctx, func(tx pgx.Tx) error {
+	err := e.txOut(ctx, ob, func(tx pgx.Tx) error {
 		o, err := e.Store.GetOrder(ctx, tx, orderID, true)
 		if err != nil {
 			return err
@@ -457,12 +457,15 @@ func (e *Engine) TestStage(ctx context.Context, req TestRequest) (*TestResult, e
 	if _, ok := c["meta"]; !ok {
 		c["meta"] = map[string]any{"order_id": "00000000-0000-0000-0000-000000000000", "reference": "ORD-TEST", "workflow_key": "test", "version": 0}
 	}
-	if vars, err := e.Store.VariablesMap(ctx); err == nil {
+	vars, red := e.varsAndRedactor(ctx)
+	if vars != nil {
 		c["vars"] = vars
 	}
 	dry := req.Mode != "execute"
 	res, inputs := e.Runner.Run(ctx, &req.Stage, c, dry && req.MockResponse == nil, req.MockResponse)
-	out := &TestResult{Result: res, Input: inputs, Context: c}
+	// the live-test panel shows what would be sent, with secret values hidden
+	red.result(res)
+	out := &TestResult{Result: res, Input: red.mapValue(inputs), Context: red.mapValue(c)}
 	if v != nil && res.Status == executor.StatusCompleted {
 		out.NextStage, _ = NextStage(v, req.Stage.Key, res.Outcome)
 	}

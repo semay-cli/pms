@@ -1,0 +1,86 @@
+# CI: static checks and unit tests per module, then the end-to-end fixtures
+# against a real Postgres + RabbitMQ (30 flows driven through the public API).
+name: ci
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOWORK: "off"
+
+jobs:
+  backend:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: pms-back } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: pms-back/go.mod, cache-dependency-path: pms-back/go.sum }
+      - run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - run: go vet ./...
+      - run: go test -race ./...
+
+  mocks:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: mock-services } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: mock-services/go.mod, cache-dependency-path: mock-services/go.sum }
+      - run: go vet ./... && go build ./...
+
+  ui:
+    runs-on: ubuntu-latest
+    defaults: { run: { working-directory: pms-ui } }
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: pms-ui/package-lock.json }
+      - run: npm ci
+      - run: npm run typecheck
+      - run: npm run build
+
+  e2e:
+    needs: [backend, mocks]
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env: { POSTGRES_USER: pms, POSTGRES_PASSWORD: pms, POSTGRES_DB: pms }
+        ports: ["5432:5432"]
+        options: --health-cmd "pg_isready -U pms" --health-interval 5s --health-retries 20
+      rabbitmq:
+        image: rabbitmq:4-alpine
+        ports: ["5672:5672"]
+        options: --health-cmd "rabbitmq-diagnostics -q ping" --health-interval 5s --health-retries 30
+    env:
+      DSN: host=localhost user=pms password=pms dbname=pms port=5432 sslmode=disable
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: pms-back/go.mod, cache-dependency-path: pms-back/go.sum }
+      - name: build
+        run: |
+          (cd mock-services && go build -o ../bin/mock-rest ./cmd/mock-rest && go build -o ../bin/mock-soap ./cmd/mock-soap)
+          (cd pms-back && go build -o ../bin/pms-server ./cmd/server && go build -o ../bin/fixtures ./cmd/fixtures)
+      - name: start mocks and server
+        run: |
+          MOCK_DB_DSN="$DSN" ADDR=:9001 nohup bin/mock-rest > mock-rest.log 2>&1 &
+          MOCK_DB_DSN="$DSN" ADDR=:9002 nohup bin/mock-soap > mock-soap.log 2>&1 &
+          DATABASE_URL="$DSN" MOCK_LOOKUP_DSN="$DSN search_path=mock_lookup" SEED_DEMO=true BROKER=rabbitmq \
+            nohup bin/pms-server > server.log 2>&1 &
+          for i in $(seq 60); do curl -fsS localhost:8080/api/v1/health/ready >/dev/null && break; sleep 1; done
+          curl -fsS localhost:8080/api/v1/health/ready
+      - name: fixtures
+        run: PMS_API_URL=http://localhost:8080 MOCK_REST_URL=http://localhost:9001 MOCK_API_KEY=demo-key-123 bin/fixtures run
+      - name: database-backed tests
+        working-directory: pms-back
+        run: PMS_TEST_DATABASE_URL="$DSN search_path=pms" go test ./internal/store/...
+      - name: logs
+        if: failure()
+        run: tail -n 200 server.log mock-rest.log mock-soap.log

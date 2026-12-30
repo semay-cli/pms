@@ -7,9 +7,10 @@ import { useAuth } from '@/lib/auth'
 import type { Channel, Connection, Variable } from '@/lib/types'
 import { Badge, Button, Card, CardHeader, Dialog, Field, Input, PageHeader, Select, Switch, Tabs } from '@/components/ui'
 import { JsonBlock } from '@/components/common'
+import { AuditLog, Webhooks } from './SettingsOps'
 
 export function Settings() {
-  const [tab, setTab] = useState<'connections' | 'variables' | 'channels' | 'system'>('connections')
+  const [tab, setTab] = useState<'connections' | 'variables' | 'channels' | 'webhooks' | 'audit' | 'system'>('connections')
   return (
     <div className="mx-auto max-w-5xl p-6">
       <PageHeader title="Settings" subtitle="Integration settings shared by all workflows — no restart needed" />
@@ -17,11 +18,15 @@ export function Settings() {
         { value: 'connections', label: 'Database connections' },
         { value: 'variables', label: 'Global variables & secrets' },
         { value: 'channels', label: 'Order channels' },
+        { value: 'webhooks', label: 'Webhooks' },
+        { value: 'audit', label: 'Audit log' },
         { value: 'system', label: 'System & queues' },
       ]} />
       {tab === 'connections' && <Connections />}
       {tab === 'variables' && <Variables />}
       {tab === 'channels' && <Channels />}
+      {tab === 'webhooks' && <Webhooks />}
+      {tab === 'audit' && <AuditLog />}
       {tab === 'system' && <SystemPanel />}
     </div>
   )

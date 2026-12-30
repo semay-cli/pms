@@ -20,9 +20,11 @@ import (
 	"pms/internal/config"
 	"pms/internal/domain"
 	"pms/internal/engine"
+	"pms/internal/executor"
 	"pms/internal/logging"
 	"pms/internal/store"
 	"pms/internal/telemetry"
+	"pms/internal/webhook"
 )
 
 type Server struct {
@@ -36,6 +38,10 @@ type Server struct {
 	Log     *zap.Logger
 	// Telemetry feeds the Monitoring page (nil = disabled).
 	Telemetry *telemetry.Recorder
+	// Outbound is the REST/SOAP transport (breaker states for health/metrics).
+	Outbound *executor.Outbound
+	// Webhooks sends lifecycle events to subscribers.
+	Webhooks *webhook.Dispatcher
 }
 
 func (s *Server) App() *fiber.App {
@@ -46,8 +52,10 @@ func (s *Server) App() *fiber.App {
 		AppName:               "pms-workflow-engine",
 		DisableStartupMessage: true, // "http listening" is logged instead
 		ErrorHandler:          errorHandler,
-		BodyLimit:             20 << 20,
-		ReadTimeout:           60 * time.Second,
+		BodyLimit:             max(s.Cfg.HTTP.BodyLimitMB, 1) << 20,
+		ReadTimeout:           orDur(s.Cfg.HTTP.ReadTimeout, 60*time.Second),
+		WriteTimeout:          orDur(s.Cfg.HTTP.WriteTimeout, 60*time.Second),
+		IdleTimeout:           orDur(s.Cfg.HTTP.IdleTimeout, 120*time.Second),
 	})
 	app.Use(requestid.New()) // X-Request-ID: taken from the caller or generated, echoed back
 	app.Use(s.requestLogger())
@@ -63,6 +71,11 @@ func (s *Server) App() *fiber.App {
 
 	// ---- public
 	app.Get("/api/v1/health", s.health)
+	app.Get("/api/v1/health/live", s.live)   // liveness: process answers
+	app.Get("/api/v1/health/ready", s.ready) // readiness: DB + broker reachable, not draining
+	if s.Cfg.MetricsEnabled && s.Telemetry != nil {
+		app.Get("/metrics", s.metrics) // Prometheus; METRICS_TOKEN = Bearer token required
+	}
 	app.Get("/api/v1/config", s.publicConfig)
 	// in-app sign-in (UI_LOGIN=form); public, the backend talks to Keycloak
 	app.Post("/api/v1/auth/login", s.login)
@@ -76,7 +89,7 @@ func (s *Server) App() *fiber.App {
 		app.Get("/api/docs", swaggerUI)
 	}
 
-	v1 := app.Group("/api/v1", s.Auth.Middleware(), s.idempotency())
+	v1 := app.Group("/api/v1", s.Auth.Middleware(), s.audit(), s.idempotency())
 	admin := auth.Require(domain.RoleAdmin)
 	ops := auth.Require(domain.RoleOperator)
 	readers := auth.Require(domain.RoleOperator, domain.RoleApprover, domain.RoleAPIClient)
@@ -112,13 +125,14 @@ func (s *Server) App() *fiber.App {
 	v1.Post("/stages/test", admin, s.testStage)
 
 	// ---- external order lifecycle API
-	v1.Post("/orders/initiate", orderAPI, s.initiateOrder)
+	v1.Post("/orders/initiate", orderAPI, s.initiateGuard(), s.initiateOrder)
 	v1.Get("/orders", readers, s.listOrders)
 	v1.Get("/orders/:orderId", readers, s.getOrder)
 	v1.Post("/orders/:orderId/retry", orderAPI, s.retryOrder)
 	v1.Post("/orders/:orderId/cancel", orderAPI, s.cancelOrder)
 	v1.Post("/orders/:orderId/skip", ops, s.skipStage)
 	v1.Post("/orders/:orderId/resume", ops, s.resumeOrder)
+	v1.Post("/orders/bulk", ops, s.bulkOrders) // retry/resume/skip/cancel many orders by ids or filter
 	v1.Get("/orders/:orderId/executions", readers, s.orderExecutions)
 	v1.Get("/orders/:orderId/events", readers, s.orderEvents)
 
@@ -146,6 +160,14 @@ func (s *Server) App() *fiber.App {
 
 	// ---- operations
 	v1.Get("/admin/broker", admin, s.brokerStats)
+	v1.Get("/admin/audit", admin, s.listAudit)
+	v1.Get("/admin/webhooks", admin, s.listWebhooks)
+	v1.Post("/admin/webhooks", admin, s.saveWebhook)
+	v1.Put("/admin/webhooks/:id", admin, s.saveWebhook)
+	v1.Delete("/admin/webhooks/:id", admin, s.deleteWebhook)
+	v1.Get("/admin/webhooks/:id/deliveries", admin, s.webhookDeliveries)
+	v1.Post("/admin/webhooks/:id/test", admin, s.testWebhook)
+	v1.Post("/admin/webhook-deliveries/:deliveryId/redeliver", admin, s.redeliver)
 	v1.Get("/admin/dlq", admin, s.peekDLQ)
 	v1.Post("/admin/dlq/replay", admin, s.replayDLQ)
 	v1.Post("/admin/seed", admin, s.seedDemo)
@@ -205,7 +227,7 @@ func (s *Server) requestLogger() fiber.Handler {
 			err = nil
 		}
 		path := c.Path()
-		if strings.HasPrefix(path, "/api/v1/health") || c.Method() == fiber.MethodOptions {
+		if strings.HasPrefix(path, "/api/v1/health") || path == "/metrics" || c.Method() == fiber.MethodOptions {
 			return nil
 		}
 		status := c.Response().StatusCode()
@@ -253,4 +275,11 @@ func swaggerUI(c *fiber.Ctx) error {
 <link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui.css"></head>
 <body><div id="ui"></div><script src="https://cdn.jsdelivr.net/npm/swagger-ui-dist@5.17.14/swagger-ui-bundle.js"></script>
 <script>SwaggerUIBundle({url:'/api/openapi.yaml',dom_id:'#ui',persistAuthorization:true});</script></body></html>`)
+}
+
+func orDur(d, def time.Duration) time.Duration {
+	if d <= 0 {
+		return def
+	}
+	return d
 }

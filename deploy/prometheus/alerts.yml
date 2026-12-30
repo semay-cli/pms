@@ -1,0 +1,85 @@
+# Prometheus alert rules for PMS (scrape /metrics on API and worker pods).
+# Tune thresholds to your traffic; every alert names its runbook section in
+# docs/OPERATIONS.md §8.
+groups:
+  - name: pms
+    rules:
+      - alert: PMSDeadLetters
+        expr: max(pms_queue_messages{queue="dlq"}) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "Messages in the dead-letter queue"
+          description: "{{ $value }} messages could not be processed. Inspect and replay in Settings → System (runbook: dead letters)."
+
+      - alert: PMSWorkQueueBacklog
+        expr: max(pms_queue_messages{queue="work"}) > 5000
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "Work queue backlog is growing"
+          description: "{{ $value }} messages waiting. Add workers or check slow stages (runbook: backlog)."
+
+      - alert: PMSOutboxStuck
+        expr: max(pms_outbox_oldest_seconds) > 120
+        for: 5m
+        labels: { severity: critical }
+        annotations:
+          summary: "Outbox messages are not being published"
+          description: "Oldest outbox row is {{ $value | humanizeDuration }} old: the broker is probably unreachable (runbook: outbox)."
+
+      - alert: PMSOrdersStalled
+        expr: max(pms_orders_stalled) > 0
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Orders stopped progressing"
+          description: "{{ $value }} active orders unchanged for longer than STUCK_AFTER. Orders page → Stalled filter (runbook: stalled orders)."
+
+      - alert: PMSHigh5xxRate
+        expr: |
+          sum(rate(pms_http_requests_seconds_count{status="5xx"}[5m]))
+            / clamp_min(sum(rate(pms_http_requests_seconds_count[5m])), 1) > 0.02
+        for: 10m
+        labels: { severity: critical }
+        annotations:
+          summary: "More than 2% of API requests fail with 5xx"
+
+      - alert: PMSStageFailureRate
+        expr: |
+          sum by (workflow) (rate(pms_stage_executions_seconds_count{result="failed"}[15m]))
+            / clamp_min(sum by (workflow) (rate(pms_stage_executions_seconds_count[15m])), 0.001) > 0.2
+        for: 15m
+        labels: { severity: warning }
+        annotations:
+          summary: "Workflow {{ $labels.workflow }}: over 20% of stage executions fail"
+
+      - alert: PMSCircuitBreakerOpen
+        expr: max(pms_breakers_open) > 0
+        for: 5m
+        labels: { severity: warning }
+        annotations:
+          summary: "A downstream host keeps failing; its calls fail fast"
+          description: "See the Monitoring page health strip or /api/v1/health/ready for the host."
+
+      - alert: PMSWebhooksFailing
+        expr: max(pms_webhook_failed_24h) > 0
+        labels: { severity: warning }
+        annotations:
+          summary: "Webhook deliveries failed for good in the last 24h"
+          description: "Settings → Webhooks → Deliveries (failed) and redeliver once the receiver is fixed."
+
+      - alert: PMSApiLatency
+        expr: |
+          histogram_quantile(0.95, sum by (le) (rate(pms_http_requests_seconds_bucket[5m]))) > 1
+        for: 10m
+        labels: { severity: warning }
+        annotations:
+          summary: "API p95 latency above 1s"
+
+      - alert: PMSInstanceDown
+        expr: up{job=~".*pms.*"} == 0
+        for: 2m
+        labels: { severity: critical }
+        annotations:
+          summary: "A PMS instance is not answering scrapes"

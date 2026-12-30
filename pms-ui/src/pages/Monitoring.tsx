@@ -85,6 +85,7 @@ export function Monitoring() {
           </div>
         }
       />
+      <HealthStrip />
       {ov.isError && <Card className="mb-4 border-rose-200 bg-rose-50 p-3 text-sm text-rose-700">Could not load telemetry: {(ov.error as Error).message}</Card>}
       {d?.errors && Object.keys(d.errors).length > 0 && (
         <Card className="mb-4 border-amber-200 bg-amber-50 p-3 text-xs text-amber-900">
@@ -410,5 +411,32 @@ function SettingsPanel({ s }: { s: MonitoringSettings }) {
         </div>
       </div>
     </Card>
+  )
+}
+
+// HealthStrip: what /health/ready reports for the instance serving this page.
+// Status colours always come with a text label.
+function HealthStrip() {
+  const { data, isError } = useQuery({ queryKey: ['ready'], queryFn: api.ready, refetchInterval: 10000 })
+  const breakers = Object.entries(data?.breakers_open ?? {})
+  const backlog = data?.outbox?.pending ?? 0
+  const oldest = data?.outbox?.oldest_age_s ?? 0
+  const items: { label: string; value: string; tone: keyof typeof STATUS }[] = isError || !data ? [{ label: 'Health', value: isError ? 'unreachable' : 'checking…', tone: isError ? 'critical' : 'neutral' }] : [
+    { label: 'Database', value: data.database ? 'up' : 'down', tone: data.database ? 'good' : 'critical' },
+    { label: 'Broker', value: data.broker === false ? 'down' : 'up', tone: data.broker === false ? 'critical' : 'good' },
+    { label: 'Outbox backlog', value: backlog ? `${backlog} (oldest ${oldest}s)` : 'empty', tone: oldest > 60 ? 'serious' : backlog ? 'warning' : 'good' },
+    { label: 'Circuit breakers', value: breakers.length ? `open: ${breakers.map(([h]) => h).join(', ')}` : 'all closed', tone: breakers.length ? 'serious' : 'good' },
+    ...(data.draining ? [{ label: 'Instance', value: 'draining', tone: 'warning' as const }] : []),
+  ]
+  return (
+    <div className="mb-4 flex flex-wrap gap-2" aria-label="Health">
+      {items.map((it) => (
+        <div key={it.label} className="flex items-center gap-2 rounded-md border border-slate-200 bg-white px-3 py-1.5 text-xs">
+          <span className="h-2 w-2 rounded-full" style={{ background: STATUS[it.tone] }} aria-hidden />
+          <span className="text-slate-500">{it.label}</span>
+          <span className="font-medium text-slate-800">{it.value}</span>
+        </div>
+      ))}
+    </div>
   )
 }

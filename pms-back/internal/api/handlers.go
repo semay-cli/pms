@@ -362,6 +362,13 @@ func (s *Server) importWorkflow(c *fiber.Ctx) error {
 		return bad("invalid workflow key in document")
 	}
 	ctx := c.Context()
+	if c.QueryBool("dry_run") {
+		plan, err := s.planImport(ctx, &doc)
+		if err != nil {
+			return err
+		}
+		return c.JSON(plan)
+	}
 	w, err := s.Store.GetWorkflow(ctx, doc.Workflow.Key)
 	if errors.Is(err, store.ErrNotFound) {
 		w, err = s.Store.CreateWorkflow(ctx, &domain.Workflow{Key: doc.Workflow.Key, Name: doc.Workflow.Name, Description: doc.Workflow.Description, Tags: doc.Workflow.Tags, CreatedBy: actor(c)})
@@ -412,6 +419,7 @@ func (s *Server) initiateOrder(c *fiber.Ctx) error {
 	if ch := c.Get("X-Channel"); ch != "" && req.Channel == "" {
 		req.Channel = ch
 	}
+	req.TraceParent = c.Get("traceparent")
 	if req.AllowDraft && !auth.Principal(c).HasRole(domain.RoleAdmin) {
 		return fiber.NewError(fiber.StatusForbidden, "only workflow_admin may run draft versions")
 	}
@@ -426,12 +434,13 @@ func (s *Server) initiateOrder(c *fiber.Ctx) error {
 	return c.Status(status).JSON(fiber.Map{
 		"order_id": o.ID, "reference": o.Reference, "status": o.Status, "workflow_key": o.WorkflowKey, "version": o.Version,
 		"current_stage": o.CurrentStageKey, "idempotent_replay": existing, "channel": o.Channel,
-		"tracking_url": "/api/v1/orders/" + o.ID,
+		"tracking_url": "/api/v1/orders/" + o.ID, "trace_id": o.Metadata["trace_id"],
 	})
 }
 
 func (s *Server) listOrders(c *fiber.Ctx) error {
 	f := store.OrderFilter{Status: c.Query("status"), WorkflowKey: c.Query("workflow"), Channel: c.Query("channel"), Search: c.Query("q"),
+		FailedStage: c.Query("failed_stage"), Stalled: time.Duration(c.QueryInt("stalled_minutes", 0)) * time.Minute,
 		Limit: c.QueryInt("limit", 50), Offset: c.QueryInt("offset", 0)}
 	orders, total, err := s.Store.ListOrders(c.Context(), f)
 	if err != nil {

@@ -23,7 +23,10 @@ var migrationFS embed.FS
 var identRe = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 // Connect opens a pool whose search_path is pinned to schema.
-func Connect(ctx context.Context, dsn, schema string) (*pgxpool.Pool, error) {
+// Connect opens a pool. maxConns caps it unless the DSN sets pool_max_conns
+// (instances × maxConns must stay below the server's max_connections; behind
+// PgBouncer it caps client connections to the proxy).
+func Connect(ctx context.Context, dsn, schema string, maxConns int) (*pgxpool.Pool, error) {
 	if !identRe.MatchString(schema) {
 		return nil, fmt.Errorf("invalid DB_SCHEMA %q", schema)
 	}
@@ -32,7 +35,9 @@ func Connect(ctx context.Context, dsn, schema string) (*pgxpool.Pool, error) {
 		return nil, fmt.Errorf("parse DATABASE_URL: %w", err)
 	}
 	cfg.ConnConfig.RuntimeParams["search_path"] = schema + ",public"
-	cfg.MaxConns = 20
+	if !strings.Contains(dsn, "pool_max_conns") {
+		cfg.MaxConns = int32(max(maxConns, 2))
+	}
 	pool, err := pgxpool.NewWithConfig(ctx, cfg)
 	if err != nil {
 		return nil, err
