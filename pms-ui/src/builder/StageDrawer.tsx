@@ -54,7 +54,7 @@ export function StageDrawer({ version, stage, onChange, onClose, onDelete, ro, g
             <div className="space-y-4">
               <Field label="Name"><Input value={stage.name} disabled={ro} onChange={(e) => set({ name: e.target.value })} /></Field>
               <Field label="Key" hint="referenced as steps.<key>.* — changing it breaks existing references">
-                <Input value={stage.key} disabled={ro} onChange={(e) => set({ key: e.target.value.replace(/[^\w]/g, '_') })} className="font-mono" />
+                <StageKeyInput value={stage.key} disabled={ro} taken={version.stages.map((s) => s.key).filter((k) => k !== stage.key)} onCommit={(key) => set({ key })} />
               </Field>
               <Field label="Description"><Textarea value={stage.description} disabled={ro} rows={3} onChange={(e) => set({ description: e.target.value })} className="font-sans text-sm" /></Field>
               <Field label="Raw configuration (advanced)">
@@ -274,6 +274,41 @@ function TestPanel({ version, stage, ro, onChange, lastOutputs, setLastOutputs }
             {res.approval !== undefined && <JsonBlock title="Approval task preview" data={res.approval} />}
             {res.effects !== undefined && <JsonBlock title="Order effects" data={res.effects} />}
           </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
+/**
+ * The stage key identifies the stage everywhere (graph, transitions, steps.<key>),
+ * so it is renamed only when the edit is committed (Enter or leaving the field)
+ * and only to a valid, unused key. While typing, the text stays local.
+ */
+function StageKeyInput({ value, taken, disabled, onCommit }: { value: string; taken: string[]; disabled?: boolean; onCommit: (key: string) => void }) {
+  const [text, setText] = useState(value)
+  useEffect(() => setText(value), [value])
+  const error = !text ? 'A key is required' : taken.includes(text) ? `Another stage already uses "${text}"` : !/^[A-Za-z_]/.test(text) ? 'Start with a letter or _' : ''
+  const commit = () => {
+    if (text === value) return
+    if (error) {
+      toast.error(`Key not changed: ${error.toLowerCase()}`)
+      setText(value)
+      return
+    }
+    onCommit(text)
+  }
+  return (
+    <div>
+      <Input value={text} disabled={disabled} onChange={(e) => setText(e.target.value.replace(/[^\w]/g, '_'))} onBlur={commit}
+        onKeyDown={(e) => {
+          if (e.key === 'Enter') { e.preventDefault(); commit() }
+          if (e.key === 'Escape') { e.stopPropagation(); setText(value) }
+        }}
+        aria-invalid={!!error} className={error && text !== value ? 'border-rose-400 font-mono' : 'font-mono'} />
+      {text !== value && (
+        <div className={`mt-1 text-[11px] ${error ? 'text-rose-600' : 'text-slate-500'}`}>
+          {error || 'Press Enter or leave the field to rename; transitions follow the new key.'}
         </div>
       )}
     </div>

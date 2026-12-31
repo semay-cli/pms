@@ -86,7 +86,7 @@ sleep 1
 (cd pms-back && LOG_FILE="$LOGS/pms-server.json.log" "$ROOT/.dev/bin/pms-server") >"$LOGS/backend.log" 2>&1 & pids+=($!)
 (cd pms-ui && npx vite --port 5173 --strictPort) >"$LOGS/ui.log" 2>&1 & pids+=($!)
 
-for i in $(seq 1 30); do curl -sf localhost:8080/api/v1/health >/dev/null && break; sleep 1; done
+for i in $(seq 1 30); do curl -sf localhost:9595/api/v1/health >/dev/null && break; sleep 1; done
 if $SEED; then
   echo "▶ seeding demo data (log: $LOGS/seed.log)"
   MOCK_API_KEY="$(envget MOCK_API_KEY)" "$ROOT/.dev/bin/fixtures" seed >"$LOGS/seed.log" 2>&1 \
@@ -95,8 +95,8 @@ fi
 cat <<MSG
 
   UI          http://localhost:5173
-  Swagger     http://localhost:8080/api/docs
-  Health      http://localhost:8080/api/v1/health
+  Swagger     http://localhost:9595/api/docs
+  Health      http://localhost:9595/api/v1/health
   Mock REST   http://localhost:9001/health      Mock SOAP  http://localhost:9002/soap/credit?wsdl
   Database    $DATABASE_URL   (schemas: pms, mock_rest, mock_soap, mock_lookup)
   Logs        $LOGS/*.log     (tail -f .dev/logs/backend.log)

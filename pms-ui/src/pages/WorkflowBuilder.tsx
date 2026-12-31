@@ -435,7 +435,8 @@ function BuilderInner() {
 
       {stageOpen && (
         <StageDrawer
-          key={stageOpen.key}
+          // stable across a rename of the open stage (its key changes, its position doesn't)
+          key={`${draft.id}:${draft.stages.indexOf(stageOpen)}`}
           version={draft}
           stage={stageOpen}
           ro={ro}
